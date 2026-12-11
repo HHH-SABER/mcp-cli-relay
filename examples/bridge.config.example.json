@@ -5,6 +5,7 @@
   "workbuddy_permission_mode": "acceptEdits",
   "workbuddy_no_session_persistence": true,
   "gemini_fallback_model": "gemini-4-hydrogen",
+  "scan_engine": "doubao",
   "relay_chain": ["qoder", "workbuddy", "gemini_api"],
   "handoff_path": "HANDOFF.md",
   "doubao_timeout_sec": 300,
@@ -15,6 +16,18 @@
       "executables": ["codex"],
       "args": ["exec", "-C", "{workspace}", "-m", "{model}", "-"],
       "timeout_sec": 600,
+      "model": ""
+    },
+    "claude_code": {
+      "executables": ["claude"],
+      "args": ["-p", "--model", "{model}"],
+      "timeout_sec": 600,
+      "model": ""
+    },
+    "gemini_cli": {
+      "executables": ["gemini"],
+      "args": ["-p", "-", "-m", "{model}"],
+      "timeout_sec": 300,
       "model": ""
     }
   }

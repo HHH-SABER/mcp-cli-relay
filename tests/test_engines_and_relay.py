@@ -211,3 +211,48 @@ def test_custom_engine_in_relay_chain(tmp_path: Path, monkeypatch) -> None:
     assert "Tier 1 - Custom CLI (codex)" in out
     assert "Codex custom ok" in out
     assert seen_cmds[0] == ["codex.exe", "exec", "-C", str(ws), "-m", "gpt-5-codex", "-"]
+
+
+def test_custom_scan_engine_replaces_doubao(tmp_path: Path, monkeypatch) -> None:
+    ws = _setup_workspace(tmp_path, monkeypatch)
+    (ws / "bridge.config.json").write_text(
+        json.dumps(
+            {
+                "scan_engine": "fast_scanner",
+                "custom_engines": {
+                    "fast_scanner": {
+                        "executables": ["gemini"],
+                        "args": ["-p", "-", "-m", "{model}"],
+                        "timeout_sec": 180,
+                        "model": "gemini-flash",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    snapshots = iter([[], ["?? touched.txt"]])
+    monkeypatch.setattr(
+        "local_cli_bridge.engines.resolve_cli",
+        lambda names: "gemini.exe" if names == ["gemini"] else None,
+    )
+    monkeypatch.setattr(
+        "local_cli_bridge.engines.get_git_status_snapshot",
+        lambda _ws: next(snapshots),
+    )
+
+    seen_inputs: list[tuple[list[str], str]] = []
+
+    def fake_run(cmd, _cwd, stdin_text, _timeout):
+        seen_inputs.append((cmd, stdin_text))
+        return True, 0, "`src/index.py:1-20` 扫描摘要", ""
+
+    monkeypatch.setattr("local_cli_bridge.engines.run_cli_subprocess", fake_run)
+
+    out = scan_with_doubao(str(ws), "梳理核心模块")
+    assert "[scan_with_doubao 成功 | 引擎: fast_scanner" in out
+    assert "警告：只读扫描期间检测到工作区变化: ?? touched.txt" in out
+    assert seen_inputs[0][0] == ["gemini.exe", "-p", "-", "-m", "gemini-flash"]
+    assert "只读检索，不要修改任何代码或文件" in seen_inputs[0][1]
+    assert "梳理核心模块" in seen_inputs[0][1]

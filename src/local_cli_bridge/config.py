@@ -20,6 +20,7 @@ DEFAULT_QODER_MODEL = "MiniMax-M4"
 DEFAULT_WORKBUDDY_MODEL = "glm-5.3"
 DEFAULT_WORKBUDDY_PERMISSION_MODE = "acceptEdits"
 DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-4-hydrogen"
+DEFAULT_SCAN_ENGINE = "doubao"
 DEFAULT_RELAY_CHAIN: tuple[str, ...] = ("qoder", "workbuddy", "gemini_api")
 DEFAULT_HANDOFF_REL_PATH = "HANDOFF.md"
 
@@ -95,6 +96,7 @@ class BridgeConfig:
     workbuddy_no_session_persistence: bool = True
     gemini_api_key: str = ""
     gemini_fallback_model: str = DEFAULT_GEMINI_FALLBACK_MODEL
+    scan_engine: str = DEFAULT_SCAN_ENGINE
     relay_chain: tuple[str, ...] = DEFAULT_RELAY_CHAIN
     handoff_path: str = DEFAULT_HANDOFF_REL_PATH
     stats_path: Path = field(default_factory=default_stats_path)
@@ -270,6 +272,11 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
         str(file_data.get("gemini_fallback_model", DEFAULT_GEMINI_FALLBACK_MODEL)),
     ).strip() or DEFAULT_GEMINI_FALLBACK_MODEL
 
+    scan_engine = os.environ.get(
+        "BRIDGE_SCAN_ENGINE",
+        str(file_data.get("scan_engine", DEFAULT_SCAN_ENGINE)),
+    ).strip() or DEFAULT_SCAN_ENGINE
+
     env_relay = os.environ.get("BRIDGE_RELAY_CHAIN", "").strip()
     relay_raw = env_relay if env_relay else file_data.get("relay_chain", DEFAULT_RELAY_CHAIN)
     relay_chain = _parse_relay_chain(relay_raw)
@@ -311,6 +318,7 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
         workbuddy_no_session_persistence=workbuddy_no_persist,
         gemini_api_key=gemini_api_key,
         gemini_fallback_model=gemini_fallback_model,
+        scan_engine=scan_engine,
         relay_chain=relay_chain,
         handoff_path=handoff_path,
         stats_path=stats_path,

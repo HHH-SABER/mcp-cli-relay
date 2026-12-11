@@ -12,7 +12,7 @@ except ImportError:
 
 from .config import load_config
 from .engines import (
-    invoke_doubao,
+    invoke_scan_engine,
     invoke_workbuddy,
     probe_cli_health,
     run_relay_execution,
@@ -41,18 +41,18 @@ def scan_with_doubao(
     append: bool = False,
     handoff_path: str = "",
 ) -> str:
-    """调用豆包 CLI 低成本只读扫描全库或长文档，并将摘要写入交接单模块一。"""
+    """调用配置的只读扫描引擎（默认豆包 CLI，可在配置中替换为其他 CLI）低成本扫描全库或长文档，并将摘要写入交接单模块一。"""
     workspace = validate_workspace(workspace_dir)
     cfg = load_config(workspace)
     recorder = StatsRecorder(cfg.stats_path)
     started = time.monotonic()
 
-    ok, result, unexpected_changes = invoke_doubao(workspace, task, model, cfg)
+    ok, result, unexpected_changes, actual_engine = invoke_scan_engine(workspace, task, model, cfg)
     duration_ms = int((time.monotonic() - started) * 1000)
 
     recorder.record(
         tool="scan_with_doubao",
-        engine="doubao",
+        engine=actual_engine,
         tier="scan",
         ok=ok,
         duration_ms=duration_ms,
@@ -61,13 +61,15 @@ def scan_with_doubao(
         output_chars=len(result) if ok else 0,
     )
 
+    engine_tag = f" | 引擎: {actual_engine}" if actual_engine != "doubao" else ""
+
     if not ok:
         warning = ""
         if unexpected_changes:
             warning = "\n[警告：只读扫描期间工作区出现意外文件变化]\n" + "\n".join(
                 f"- `{line}`" for line in unexpected_changes
             )
-        return f"[scan_with_doubao 失败]\n{result}{warning}"
+        return f"[scan_with_doubao 失败{engine_tag}]\n{result}{warning}"
 
     warning_prefix = ""
     if unexpected_changes:
@@ -83,8 +85,8 @@ def scan_with_doubao(
             handoff_path=handoff_path,
             default_rel=cfg.handoff_path,
         )
-        return f"[scan_with_doubao 成功 | 已写入 {saved_path} 模块一]\n\n{warning_prefix}{result}"
-    return f"[scan_with_doubao 成功]\n\n{warning_prefix}{result}"
+        return f"[scan_with_doubao 成功{engine_tag} | 已写入 {saved_path} 模块一]\n\n{warning_prefix}{result}"
+    return f"[scan_with_doubao 成功{engine_tag}]\n\n{warning_prefix}{result}"
 
 
 @mcp.tool()

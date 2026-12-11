@@ -114,6 +114,7 @@ def probe_cli_health(cfg: BridgeConfig, deep: bool = False) -> dict[str, object]
         "clis": clis,
         "custom_engines": custom_status,
         "gemini_api_key_configured": is_api_key_configured(cfg.gemini_api_key),
+        "scan_engine": cfg.scan_engine,
         "relay_chain": list(cfg.relay_chain),
         "models": {
             "doubao_model": cfg.doubao_model,
@@ -123,6 +124,17 @@ def probe_cli_health(cfg: BridgeConfig, deep: bool = False) -> dict[str, object]
             "gemini_fallback_model": cfg.gemini_fallback_model,
         },
     }
+
+
+def _build_scan_prompt(task: str) -> str:
+    """Build the shared read-only codebase/document scan prompt."""
+    return (
+        "你是代码库与长文档前端初筛助手（只读检索，不要修改任何代码或文件）。\n"
+        "请基于当前工作区完成以下初筛任务，并严格输出：\n"
+        "1. 精确文件路径与关键行号（如 `path/to/file.py:12-48`）；\n"
+        "2. 300 字以内的核心逻辑摘要与结构结论。\n\n"
+        f"任务描述：\n{task.strip()}"
+    )
 
 
 def invoke_doubao(
@@ -141,13 +153,7 @@ def invoke_doubao(
         )
 
     selected_model = model.strip() or cfg.doubao_model
-    prompt = (
-        "你是代码库与长文档前端初筛助手（只读检索，不要修改任何代码或文件）。\n"
-        "请基于当前工作区完成以下初筛任务，并严格输出：\n"
-        "1. 精确文件路径与关键行号（如 `path/to/file.py:12-48`）；\n"
-        "2. 300 字以内的核心逻辑摘要与结构结论。\n\n"
-        f"任务描述：\n{task.strip()}"
-    )
+    prompt = _build_scan_prompt(task)
 
     cmd = [exe, "-C", str(workspace), "-p", "-", "--permission-mode", "ask_risky"]
     if selected_model:
@@ -166,6 +172,34 @@ def invoke_doubao(
             unexpected_changes,
         )
     return True, truncate_output(stdout or stderr), unexpected_changes
+
+
+def invoke_scan_engine(
+    workspace: Path,
+    task: str,
+    model: str,
+    cfg: BridgeConfig,
+) -> tuple[bool, str, list[str], str]:
+    """Dispatch read-only scan to the configured scan engine (`doubao` or custom engine)."""
+    engine_name = cfg.scan_engine.strip() or "doubao"
+    if engine_name == "doubao":
+        ok, result, unexpected = invoke_doubao(workspace, task, model, cfg)
+        return ok, result, unexpected, "doubao"
+
+    if engine_name in cfg.custom_engines:
+        prompt = _build_scan_prompt(task)
+        git_before = get_git_status_snapshot(workspace)
+        ok, result, _reason = invoke_custom_engine(engine_name, workspace, prompt, model, cfg)
+        git_after = get_git_status_snapshot(workspace)
+        unexpected = diff_git_snapshots(git_before, git_after)
+        return ok, result, unexpected, engine_name
+
+    return (
+        False,
+        f"未定义的扫描引擎 `{engine_name}`，请使用 `doubao` 或在 `custom_engines` 中声明。",
+        [],
+        engine_name,
+    )
 
 
 def invoke_qoder(

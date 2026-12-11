@@ -41,6 +41,7 @@ def test_load_config_precedence_env_over_file(tmp_path: Path, monkeypatch) -> No
             {
                 "qoder_model": "FileModel-Q",
                 "workbuddy_model": "FileModel-W",
+                "scan_engine": "file_scanner",
                 "relay_chain": ["workbuddy", "qoder"],
                 "handoff_path": ".bridge/HANDOFF.md",
                 "custom_engines": {
@@ -58,12 +59,14 @@ def test_load_config_precedence_env_over_file(tmp_path: Path, monkeypatch) -> No
 
     monkeypatch.setenv("BRIDGE_CONFIG_PATH", str(config_file))
     monkeypatch.setenv("QODER_MODEL", "EnvModel-Q")
+    monkeypatch.setenv("BRIDGE_SCAN_ENGINE", "env_scanner")
     monkeypatch.setenv("BRIDGE_RELAY_CHAIN", "qoder,codex,gemini_api")
 
     cfg = load_config(tmp_path)
     assert cfg.config_source == str(config_file)
     assert cfg.qoder_model == "EnvModel-Q"
     assert cfg.workbuddy_model == "FileModel-W"
+    assert cfg.scan_engine == "env_scanner"
     assert cfg.relay_chain == ("qoder", "codex", "gemini_api")
     assert cfg.handoff_path == ".bridge/HANDOFF.md"
     assert "codex" in cfg.custom_engines
@@ -72,12 +75,14 @@ def test_load_config_precedence_env_over_file(tmp_path: Path, monkeypatch) -> No
 
 def test_load_config_defaults_when_no_file(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("BRIDGE_CONFIG_PATH", raising=False)
+    monkeypatch.delenv("BRIDGE_SCAN_ENGINE", raising=False)
     monkeypatch.delenv("BRIDGE_RELAY_CHAIN", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
 
     cfg = load_config(tmp_path)
     assert cfg.config_source == "builtin_defaults"
+    assert cfg.scan_engine == "doubao"
     assert cfg.relay_chain == DEFAULT_RELAY_CHAIN
 
 
