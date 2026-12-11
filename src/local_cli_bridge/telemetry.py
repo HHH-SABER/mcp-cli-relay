@@ -71,16 +71,36 @@ def _to_float(val: Any) -> float | None:
         return None
 
 
-def _extract_result_payload(raw_stdout: str) -> dict[str, Any] | None:
-    """Extract a JSON result payload from raw CLI stdout (handles log-prefixed lines)."""
+def _extract_result_and_extra_credits(raw_stdout: str) -> tuple[dict[str, Any] | None, float | None]:
+    """Extract a JSON result payload and any array-level rawUsage credits from CLI stdout."""
     cleaned = (raw_stdout or "").strip()
     if not cleaned:
-        return None
+        return None, None
 
     try:
         parsed = json.loads(cleaned)
         if isinstance(parsed, dict) and "result" in parsed:
-            return parsed
+            return parsed, None
+        if isinstance(parsed, list):
+            payload: dict[str, Any] | None = None
+            credit_sum = 0.0
+            seen_credit = False
+            for item in parsed:
+                if not isinstance(item, dict):
+                    continue
+                provider_data = item.get("providerData")
+                if isinstance(provider_data, dict):
+                    raw_usage = provider_data.get("rawUsage")
+                    if isinstance(raw_usage, dict):
+                        cred = _to_float(raw_usage.get("credit"))
+                        if cred is not None:
+                            credit_sum += cred
+                            seen_credit = True
+            for item in reversed(parsed):
+                if isinstance(item, dict) and "result" in item:
+                    payload = item
+                    break
+            return payload, (round(credit_sum, 6) if seen_credit else None)
     except json.JSONDecodeError:
         pass
 
@@ -93,8 +113,8 @@ def _extract_result_payload(raw_stdout: str) -> dict[str, Any] | None:
         except json.JSONDecodeError:
             continue
         if isinstance(parsed, dict) and "result" in parsed:
-            return parsed
-    return None
+            return parsed, None
+    return None, None
 
 
 def _sum_model_usage(model_usage: Any) -> tuple[int | None, int | None, float | None, float | None]:
@@ -142,7 +162,7 @@ def _sum_model_usage(model_usage: Any) -> tuple[int | None, int | None, float | 
 
 def parse_cli_json_output(raw_stdout: str) -> tuple[str, UsageMetrics]:
     """Parse structured JSON stdout from Qoder/CodeBuddy/Doubao CLIs; fallback to raw text."""
-    payload = _extract_result_payload(raw_stdout)
+    payload, extra_credits = _extract_result_and_extra_credits(raw_stdout)
     if payload is None:
         return raw_stdout, UsageMetrics()
 
@@ -170,7 +190,9 @@ def parse_cli_json_output(raw_stdout: str) -> tuple[str, UsageMetrics]:
         base_in = _to_int(usage_obj.get("input_tokens"))
         cache_read = _to_int(usage_obj.get("cache_read_input_tokens")) or 0
         cache_create = _to_int(usage_obj.get("cache_creation_input_tokens")) or 0
-        if base_in is not None or cache_read or cache_create:
+        if base_in is not None and base_in > 0 and cache_read <= base_in:
+            input_tokens = base_in
+        elif base_in is not None or cache_read or cache_create:
             input_tokens = (base_in or 0) + cache_read + cache_create
         output_tokens = _to_int(usage_obj.get("output_tokens"))
 
@@ -187,6 +209,8 @@ def parse_cli_json_output(raw_stdout: str) -> tuple[str, UsageMetrics]:
     reported_credits = _to_float(payload.get("total_credits"))
     if reported_credits is None:
         reported_credits = mu_credits
+    if reported_credits is None:
+        reported_credits = extra_credits
     if reported_credits is not None:
         has_reported = True
 

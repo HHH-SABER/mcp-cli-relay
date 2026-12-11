@@ -29,11 +29,38 @@ def test_parse_qoder_json_output_extracts_usage_and_credits() -> None:
     }
     text, usage = parse_cli_json_output(json.dumps(payload, ensure_ascii=False))
     assert text == "已完成接口修改"
-    assert usage.input_tokens == 1500
+    assert usage.input_tokens == 1200
     assert usage.output_tokens == 450
-    assert usage.total_tokens == 1950
+    assert usage.total_tokens == 1650
     assert usage.reported_credits == 0.25
     assert usage.reported_cost_usd == 0.012
+    assert usage.num_turns == 2
+    assert usage.usage_source == "reported"
+
+
+def test_parse_workbuddy_json_array_extracts_result_and_raw_usage_credit() -> None:
+    events = [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+        {
+            "type": "message",
+            "role": "assistant",
+            "providerData": {"rawUsage": {"credit": 4.89, "prompt_tokens": 26749, "completion_tokens": 2}},
+            "content": [{"type": "output_text", "text": "OK"}],
+        },
+        {
+            "type": "result",
+            "subtype": "success",
+            "result": "OK",
+            "num_turns": 2,
+            "usage": {"input_tokens": 26749, "output_tokens": 2, "cache_read_input_tokens": 3072},
+        },
+    ]
+    text, usage = parse_cli_json_output(json.dumps(events, ensure_ascii=False))
+    assert text == "OK"
+    assert usage.input_tokens == 26749
+    assert usage.output_tokens == 2
+    assert usage.total_tokens == 26751
+    assert usage.reported_credits == 4.89
     assert usage.num_turns == 2
     assert usage.usage_source == "reported"
 
