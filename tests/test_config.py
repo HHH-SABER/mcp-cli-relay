@@ -43,6 +43,8 @@ def test_load_config_precedence_env_over_file(tmp_path: Path, monkeypatch) -> No
                 "workbuddy_model": "FileModel-W",
                 "scan_engine": "file_scanner",
                 "relay_chain": ["workbuddy", "qoder"],
+                "json_output_mode": True,
+                "credit_multipliers": {"file_scanner": 0.02, "qoder": 0.3},
                 "handoff_path": ".bridge/HANDOFF.md",
                 "custom_engines": {
                     "codex": {
@@ -61,6 +63,7 @@ def test_load_config_precedence_env_over_file(tmp_path: Path, monkeypatch) -> No
     monkeypatch.setenv("QODER_MODEL", "EnvModel-Q")
     monkeypatch.setenv("BRIDGE_SCAN_ENGINE", "env_scanner")
     monkeypatch.setenv("BRIDGE_RELAY_CHAIN", "qoder,codex,gemini_api")
+    monkeypatch.setenv("BRIDGE_JSON_OUTPUT", "false")
 
     cfg = load_config(tmp_path)
     assert cfg.config_source == str(config_file)
@@ -68,6 +71,9 @@ def test_load_config_precedence_env_over_file(tmp_path: Path, monkeypatch) -> No
     assert cfg.workbuddy_model == "FileModel-W"
     assert cfg.scan_engine == "env_scanner"
     assert cfg.relay_chain == ("qoder", "codex", "gemini_api")
+    assert cfg.json_output_mode is False
+    assert cfg.credit_multipliers["qoder"] == 0.3
+    assert cfg.credit_multipliers["doubao"] == 0.01
     assert cfg.handoff_path == ".bridge/HANDOFF.md"
     assert "codex" in cfg.custom_engines
     assert cfg.custom_engines["codex"].timeout_sec == 450

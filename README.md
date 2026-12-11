@@ -29,7 +29,7 @@
 - **脏工作区熔断与只读监测**：上游编码 CLI 若已修改代码再异常退出或超时，默认立即熔断停止继续接力；只读扫描前后自动做 Git 快照比对并提示意外改动。
 - **跨平台进程树超时清理**：同时兼容 Windows（`CREATE_NEW_PROCESS_GROUP` + `taskkill /T`）与 macOS / Linux（`start_new_session` + `killpg`），杜绝子进程超时残留。
 - **原子化交接单管理**：基于 HTML 注释锚点 + 同目录临时文件原子替换更新 `HANDOFF.md`，支持追加模式（`append=True`）与工作区路径防穿越校验。
-- **深度健康检查与调用统计**：支持 CLI 版本与登录态轻量探测（脱敏输出），并将每次调用记录到轻量 JSONL 日志以汇总命中率与耗时。
+- **深度健康检查与协作战报**：支持 CLI 版本与登录态轻量探测（脱敏输出）；自动解析各 CLI 的 JSON 用量与 `Git` 文件变动数，在每次工具返回顶部附带单行 `[协作回执]`，并支持通过 `get_bridge_stats(format="markdown")` 一键输出协作分工与积分参考战报。
 
 ---
 
@@ -106,7 +106,7 @@ pip install -e ".[dev]"
 | `scan_with_doubao` | 调用配置的只读扫描引擎（默认 Doubao，可替换为任意自定义 CLI）写入模块一 | `append: bool = False`, `handoff_path: str = ""` |
 | `execute_with_workbuddy` | 显式调用 WorkBuddy (`codebuddy`) 执行任务并写入模块三 | `append: bool = False`, `handoff_path: str = ""` |
 | `execute_with_qoder` | 按配置的 `relay_chain` 依次接力执行编码任务，含脏工作区熔断 | `context_files`, `allow_dirty_fallback`, `append`, `handoff_path` |
-| `get_bridge_stats` | 读取近期 JSONL 日志并汇总调用次数、引擎分布与耗时 | `limit: int = 100` |
+| `get_bridge_stats` | 汇总调用次数、引擎分布、Tokens 与参考积分；`format="markdown"` 输出协作战报 | `limit`, `workspace_dir`, `since_minutes`, `format` |
 
 ---
 

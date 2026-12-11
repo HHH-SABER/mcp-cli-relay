@@ -23,6 +23,12 @@ DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-4-hydrogen"
 DEFAULT_SCAN_ENGINE = "doubao"
 DEFAULT_RELAY_CHAIN: tuple[str, ...] = ("qoder", "workbuddy", "gemini_api")
 DEFAULT_HANDOFF_REL_PATH = "HANDOFF.md"
+DEFAULT_CREDIT_MULTIPLIERS: dict[str, float] = {
+    "doubao": 0.01,
+    "qoder": 0.25,
+    "workbuddy": 0.25,
+    "gemini_api": 1.0,
+}
 
 _PLACEHOLDER_MARKERS = (
     "替换为",
@@ -104,6 +110,10 @@ class BridgeConfig:
     coding_cli_timeout_sec: int = CODING_CLI_TIMEOUT_SEC
     gemini_api_timeout_sec: int = GEMINI_API_TIMEOUT_SEC
     health_probe_timeout_sec: int = HEALTH_PROBE_TIMEOUT_SEC
+    json_output_mode: bool = True
+    credit_multipliers: dict[str, float] = field(
+        default_factory=lambda: dict(DEFAULT_CREDIT_MULTIPLIERS)
+    )
     custom_engines: dict[str, CustomEngineConfig] = field(default_factory=dict)
     config_source: str = "builtin_defaults"
 
@@ -179,6 +189,21 @@ def is_api_key_configured(raw_key: str | None) -> bool:
     if any(ord(ch) > 127 for ch in val):
         return False
     return len(val) >= 16
+
+
+def _parse_credit_multipliers(raw_multipliers: Any) -> dict[str, float]:
+    """Merge user-configured reference credit multipliers onto built-in defaults."""
+    merged = dict(DEFAULT_CREDIT_MULTIPLIERS)
+    if not isinstance(raw_multipliers, dict):
+        return merged
+    for key, val in raw_multipliers.items():
+        if not isinstance(key, str) or not key.strip() or isinstance(val, bool):
+            continue
+        try:
+            merged[key.strip()] = float(val)
+        except (TypeError, ValueError):
+            continue
+    return merged
 
 
 def _parse_custom_engines(raw_engines: Any) -> dict[str, CustomEngineConfig]:
@@ -308,6 +333,11 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
         HEALTH_PROBE_TIMEOUT_SEC,
     )
 
+    json_output_mode = _parse_bool(
+        os.environ.get("BRIDGE_JSON_OUTPUT", file_data.get("json_output_mode", True)),
+        True,
+    )
+    credit_multipliers = _parse_credit_multipliers(file_data.get("credit_multipliers"))
     custom_engines = _parse_custom_engines(file_data.get("custom_engines"))
 
     return BridgeConfig(
@@ -326,6 +356,8 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
         coding_cli_timeout_sec=coding_timeout,
         gemini_api_timeout_sec=gemini_timeout,
         health_probe_timeout_sec=probe_timeout,
+        json_output_mode=json_output_mode,
+        credit_multipliers=credit_multipliers,
         custom_engines=custom_engines,
         config_source=config_source,
     )

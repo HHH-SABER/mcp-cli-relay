@@ -38,11 +38,24 @@
 1. **Step 1（扫库）**：主大脑调用 `scan_with_doubao(workspace_dir="...", task="定位请求入口、中间件注册位置与现有配置加载方式")`。扫描引擎只读检索后，把 `src/app.py:24-60`、`src/middleware.py:10-85` 和 200 字结构摘要写入 `HANDOFF.md` 模块一。
 2. **Step 2（规划）**：主大脑只读 `HANDOFF.md` 和上述 2 个文件，确定接口设计与测试要求，把 3 条原子化改动步骤写进 `HANDOFF.md` 模块二。
 3. **Step 3（接力施工）**：主大脑调用 `execute_with_qoder(workspace_dir="...", task="按 HANDOFF.md 模块二实现限流中间件并补齐 pytest 用例，跑完测试写回模块三")`。若 Tier 1 额度用尽，桥接器在确认工作区干净后自动接力 Tier 2 完成施工并写入模块三。
-4. **Step 4（终审与重置）**：主大脑检查 `git diff` 和模块三测试输出，验收通过后提醒开启 **New Conversation** 进入下一个需求。
+4. **Step 4（终审与战报）**：主大脑检查 `git diff` 和模块三测试输出，最后调用 `get_bridge_stats(workspace_dir="...", since_minutes=60, format="markdown")`，把真实的分工与消耗战报附在结项回复末尾，并提醒开启 **New Conversation** 进入下一个需求。
 
 ---
 
-## 四、如何替换为任意其他 Agent CLI（不限豆包 / Qoder / WorkBuddy）
+## 四、协作过程透明化与积分战报机制（v0.3.0）
+
+每次工具返回和 `HANDOFF.md` 写入顶部都会自动附带一行硬数据回执：
+
+```text
+[协作回执 | 引擎: Tier 1 Qoder CLI (MiniMax-M4) | 耗时: 12.4s | 变动文件: 3 | 官方积分: 0.25 | 参考倍率: 0.25x | Tokens: in=3200/out=850]
+```
+
+- **真实用量提取**：开启 `"json_output_mode": true`（默认开启）时，自动从 Qoder / WorkBuddy 的 JSON 输出提取 `usage`、`total_credits`、`total_cost_usd`，从 Doubao 提取 `tool_calls` 次数，从 Gemini REST API 提取 `usageMetadata`。
+- **参考倍率折算**：可在 `bridge.config.json` 的 `credit_multipliers` 中按模型名或引擎名配置参考积分倍率；主大脑自身消耗的宿主平台积分因客户端不对外暴露，战报中会标注“以宿主客户端实际扣减为准”。
+
+---
+
+## 五、如何替换为任意其他 Agent CLI（不限豆包 / Qoder / WorkBuddy）
 
 `doubao`、`qoder`、`workbuddy` 只是**开箱即用的默认预设**。只要你手头有支持**非交互命令行调用（从 stdin 读取提示词）**的任意编码或对话 CLI——例如 **Claude Code、OpenAI Codex CLI、Gemini CLI、Aider、OpenCode** 等——都可以直接在 `bridge.config.json` 中零改代码替换：
 

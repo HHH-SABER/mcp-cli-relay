@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "local-cli-bridge"
-version = "0.2.0"
+version = "0.3.0"
 description = "Cross-platform stdio MCP bridge connecting Antigravity/Gemini to Doubao, Qoder, WorkBuddy, and custom coding CLIs with automatic fallback and handoff management."
 readme = "README.md"
 requires-python = ">=3.10"

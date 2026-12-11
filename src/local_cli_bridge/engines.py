@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
+import time
 import urllib.error
 import urllib.request
 
@@ -27,6 +28,13 @@ from .runner import (
     looks_like_auth_or_quota_error,
     run_cli_subprocess,
     truncate_output,
+)
+from .telemetry import (
+    UsageMetrics,
+    enrich_estimated_credits,
+    format_receipt_banner,
+    parse_cli_json_output,
+    parse_gemini_usage,
 )
 
 _TOKEN_REDACT_PATTERN = re.compile(
@@ -137,25 +145,59 @@ def _build_scan_prompt(task: str) -> str:
     )
 
 
+@dataclass(frozen=True)
+class EngineInvocationResult:
+    """Normalized execution result from any scan, CLI, or API engine."""
+
+    ok: bool
+    output: str
+    reason: str
+    engine: str = ""
+    model: str = ""
+    usage: UsageMetrics = field(default_factory=UsageMetrics)
+    changed_files: list[str] = field(default_factory=list)
+    duration_ms: int = 0
+
+
+def _finalize_cli_output(
+    raw_output: str,
+    engine: str,
+    model: str,
+    cfg: BridgeConfig,
+    parse_json: bool = True,
+) -> tuple[str, UsageMetrics]:
+    """Parse JSON stdout if enabled, apply credit multiplier, and truncate text."""
+    if parse_json:
+        text, usage = parse_cli_json_output(raw_output)
+    else:
+        text, usage = raw_output, UsageMetrics()
+    enriched = enrich_estimated_credits(usage, engine, model, cfg.credit_multipliers)
+    return truncate_output(text), enriched
+
+
 def invoke_doubao(
     workspace: Path,
     task: str,
     model: str,
     cfg: BridgeConfig,
-) -> tuple[bool, str, list[str]]:
+) -> EngineInvocationResult:
     """Run Doubao CLI in headless scan mode and monitor unexpected workspace changes."""
+    started = time.monotonic()
+    selected_model = model.strip() or cfg.doubao_model
     exe = resolve_cli(["doubao"])
     if not exe:
-        return (
-            False,
-            "未找到 `doubao` CLI，请确认已全局安装 `@bytedance/doubao-cli` 且在 PATH 中。",
-            [],
+        return EngineInvocationResult(
+            ok=False,
+            output="未找到 `doubao` CLI，请确认已全局安装 `@bytedance/doubao-cli` 且在 PATH 中。",
+            reason="missing_cli",
+            engine="doubao",
+            model=selected_model,
         )
 
-    selected_model = model.strip() or cfg.doubao_model
     prompt = _build_scan_prompt(task)
-
     cmd = [exe, "-C", str(workspace), "-p", "-", "--permission-mode", "ask_risky"]
+    if cfg.json_output_mode:
+        cmd.extend(["--output-format", "json"])
     if selected_model:
         cmd.extend(["--model", selected_model])
 
@@ -163,15 +205,34 @@ def invoke_doubao(
     ok, code, stdout, stderr = run_cli_subprocess(cmd, workspace, prompt, cfg.doubao_timeout_sec)
     git_after = get_git_status_snapshot(workspace)
     unexpected_changes = diff_git_snapshots(git_before, git_after)
+    duration_ms = int((time.monotonic() - started) * 1000)
 
     if not ok:
         detail = stderr or stdout or f"退出码 {code}"
-        return (
-            False,
-            f"豆包 CLI 执行失败（退出码 {code}）: {truncate_output(detail, 4000)}",
-            unexpected_changes,
+        return EngineInvocationResult(
+            ok=False,
+            output=f"豆包 CLI 执行失败（退出码 {code}）: {truncate_output(detail, 4000)}",
+            reason="auth_or_quota" if looks_like_auth_or_quota_error(stdout, stderr) else f"exit_{code}",
+            engine="doubao",
+            model=selected_model,
+            changed_files=unexpected_changes,
+            duration_ms=duration_ms,
         )
-    return True, truncate_output(stdout or stderr), unexpected_changes
+
+    raw_output = stdout or stderr
+    final_text, usage = _finalize_cli_output(
+        raw_output, "doubao", selected_model, cfg, parse_json=cfg.json_output_mode
+    )
+    return EngineInvocationResult(
+        ok=True,
+        output=final_text,
+        reason="ok",
+        engine="doubao",
+        model=selected_model,
+        usage=usage,
+        changed_files=unexpected_changes,
+        duration_ms=duration_ms,
+    )
 
 
 def invoke_scan_engine(
@@ -179,26 +240,34 @@ def invoke_scan_engine(
     task: str,
     model: str,
     cfg: BridgeConfig,
-) -> tuple[bool, str, list[str], str]:
+) -> EngineInvocationResult:
     """Dispatch read-only scan to the configured scan engine (`doubao` or custom engine)."""
     engine_name = cfg.scan_engine.strip() or "doubao"
     if engine_name == "doubao":
-        ok, result, unexpected = invoke_doubao(workspace, task, model, cfg)
-        return ok, result, unexpected, "doubao"
+        return invoke_doubao(workspace, task, model, cfg)
 
     if engine_name in cfg.custom_engines:
         prompt = _build_scan_prompt(task)
         git_before = get_git_status_snapshot(workspace)
-        ok, result, _reason = invoke_custom_engine(engine_name, workspace, prompt, model, cfg)
+        res = invoke_custom_engine(engine_name, workspace, prompt, model, cfg)
         git_after = get_git_status_snapshot(workspace)
         unexpected = diff_git_snapshots(git_before, git_after)
-        return ok, result, unexpected, engine_name
+        return EngineInvocationResult(
+            ok=res.ok,
+            output=res.output,
+            reason=res.reason,
+            engine=engine_name,
+            model=res.model,
+            usage=res.usage,
+            changed_files=unexpected,
+            duration_ms=res.duration_ms,
+        )
 
-    return (
-        False,
-        f"未定义的扫描引擎 `{engine_name}`，请使用 `doubao` 或在 `custom_engines` 中声明。",
-        [],
-        engine_name,
+    return EngineInvocationResult(
+        ok=False,
+        output=f"未定义的扫描引擎 `{engine_name}`，请使用 `doubao` 或在 `custom_engines` 中声明。",
+        reason="unknown_engine",
+        engine=engine_name,
     )
 
 
@@ -207,13 +276,20 @@ def invoke_qoder(
     task: str,
     model: str,
     cfg: BridgeConfig,
-) -> tuple[bool, str, str]:
-    """Run Qoder CLI in non-interactive mode. Returns (ok, output_or_err, reason_tag)."""
+) -> EngineInvocationResult:
+    """Run Qoder CLI in non-interactive mode."""
+    started = time.monotonic()
+    selected_model = model.strip() or cfg.qoder_model
     exe = resolve_cli(["qoderclicn", "qodercn", "qodercli", "qoder"])
     if not exe:
-        return False, "未检测到 `qoderclicn` / `qodercn` / `qodercli` / `qoder` 可执行文件", "missing_cli"
+        return EngineInvocationResult(
+            ok=False,
+            output="未检测到 `qoderclicn` / `qodercn` / `qodercli` / `qoder` 可执行文件",
+            reason="missing_cli",
+            engine="qoder",
+            model=selected_model,
+        )
 
-    selected_model = model.strip() or cfg.qoder_model
     cmd = [
         exe,
         "-p",
@@ -223,19 +299,49 @@ def invoke_qoder(
         "accept_edits",
         "--no-session-persistence",
     ]
+    if cfg.json_output_mode:
+        cmd.extend(["-o", "json"])
     if selected_model:
         cmd.extend(["-m", selected_model])
 
     ok, code, stdout, stderr = run_cli_subprocess(cmd, workspace, task.strip(), cfg.coding_cli_timeout_sec)
+    duration_ms = int((time.monotonic() - started) * 1000)
+
     if not ok:
         detail = stderr or stdout or f"退出码 {code}"
         reason = "auth_or_quota" if looks_like_auth_or_quota_error(stdout, stderr) else f"exit_{code}"
-        return False, f"Qoder CLI 失败（{detail}）", reason
+        return EngineInvocationResult(
+            ok=False,
+            output=f"Qoder CLI 失败（{detail}）",
+            reason=reason,
+            engine="qoder",
+            model=selected_model,
+            duration_ms=duration_ms,
+        )
 
-    output = stdout or stderr
-    if not output:
-        return False, "Qoder CLI 返回空输出", "empty_output"
-    return True, truncate_output(output), "ok"
+    raw_output = stdout or stderr
+    if not raw_output:
+        return EngineInvocationResult(
+            ok=False,
+            output="Qoder CLI 返回空输出",
+            reason="empty_output",
+            engine="qoder",
+            model=selected_model,
+            duration_ms=duration_ms,
+        )
+
+    final_text, usage = _finalize_cli_output(
+        raw_output, "qoder", selected_model, cfg, parse_json=cfg.json_output_mode
+    )
+    return EngineInvocationResult(
+        ok=True,
+        output=final_text,
+        reason="ok",
+        engine="qoder",
+        model=selected_model,
+        usage=usage,
+        duration_ms=duration_ms,
+    )
 
 
 def invoke_workbuddy(
@@ -244,31 +350,67 @@ def invoke_workbuddy(
     model: str,
     permission_mode: str,
     cfg: BridgeConfig,
-) -> tuple[bool, str, str]:
+) -> EngineInvocationResult:
     """Run WorkBuddy (codebuddy/cbc) CLI in non-interactive mode."""
+    started = time.monotonic()
+    selected_model = model.strip() or cfg.workbuddy_model
     exe = resolve_cli(["codebuddy", "cbc"])
     if not exe:
-        return False, "未检测到 `codebuddy` / `cbc` 可执行文件", "missing_cli"
+        return EngineInvocationResult(
+            ok=False,
+            output="未检测到 `codebuddy` / `cbc` 可执行文件",
+            reason="missing_cli",
+            engine="workbuddy",
+            model=selected_model,
+        )
 
-    selected_model = model.strip() or cfg.workbuddy_model
     selected_perm = permission_mode.strip() or cfg.workbuddy_permission_mode
-
     cmd = [exe, "-p", "-y", "--permission-mode", selected_perm]
+    if cfg.json_output_mode:
+        cmd.extend(["--output-format", "json"])
     if cfg.workbuddy_no_session_persistence:
         cmd.append("--no-session-persistence")
     if selected_model:
         cmd.extend(["--model", selected_model])
 
     ok, code, stdout, stderr = run_cli_subprocess(cmd, workspace, task.strip(), cfg.coding_cli_timeout_sec)
+    duration_ms = int((time.monotonic() - started) * 1000)
+
     if not ok:
         detail = stderr or stdout or f"退出码 {code}"
         reason = "auth_or_quota" if looks_like_auth_or_quota_error(stdout, stderr) else f"exit_{code}"
-        return False, f"WorkBuddy CLI 失败（{detail}）", reason
+        return EngineInvocationResult(
+            ok=False,
+            output=f"WorkBuddy CLI 失败（{detail}）",
+            reason=reason,
+            engine="workbuddy",
+            model=selected_model,
+            duration_ms=duration_ms,
+        )
 
-    output = stdout or stderr
-    if not output:
-        return False, "WorkBuddy CLI 返回空输出", "empty_output"
-    return True, truncate_output(output), "ok"
+    raw_output = stdout or stderr
+    if not raw_output:
+        return EngineInvocationResult(
+            ok=False,
+            output="WorkBuddy CLI 返回空输出",
+            reason="empty_output",
+            engine="workbuddy",
+            model=selected_model,
+            duration_ms=duration_ms,
+        )
+
+    final_text, usage = _finalize_cli_output(
+        raw_output, "workbuddy", selected_model, cfg, parse_json=cfg.json_output_mode
+    )
+    return EngineInvocationResult(
+        ok=True,
+        output=final_text,
+        reason="ok",
+        engine="workbuddy",
+        model=selected_model,
+        usage=usage,
+        duration_ms=duration_ms,
+    )
 
 
 def _expand_custom_args(spec: CustomEngineConfig, workspace: Path, selected_model: str) -> list[str]:
@@ -299,28 +441,63 @@ def invoke_custom_engine(
     task: str,
     model: str,
     cfg: BridgeConfig,
-) -> tuple[bool, str, str]:
+) -> EngineInvocationResult:
     """Invoke a user-defined CLI engine configured under `custom_engines`."""
+    started = time.monotonic()
     spec = cfg.custom_engines.get(name)
     if spec is None:
-        return False, f"未定义自定义引擎: {name}", "unknown_engine"
-
-    exe = resolve_cli(list(spec.executables))
-    if not exe:
-        return False, f"未检测到自定义引擎 `{name}` 可执行文件: {', '.join(spec.executables)}", "missing_cli"
+        return EngineInvocationResult(
+            ok=False, output=f"未定义自定义引擎: {name}", reason="unknown_engine", engine=name
+        )
 
     selected_model = model.strip() or spec.model
+    exe = resolve_cli(list(spec.executables))
+    if not exe:
+        return EngineInvocationResult(
+            ok=False,
+            output=f"未检测到自定义引擎 `{name}` 可执行文件: {', '.join(spec.executables)}",
+            reason="missing_cli",
+            engine=name,
+            model=selected_model,
+        )
+
     cmd = [exe, *_expand_custom_args(spec, workspace, selected_model)]
     ok, code, stdout, stderr = run_cli_subprocess(cmd, workspace, task.strip(), spec.timeout_sec)
+    duration_ms = int((time.monotonic() - started) * 1000)
+
     if not ok:
         detail = stderr or stdout or f"退出码 {code}"
         reason = "auth_or_quota" if looks_like_auth_or_quota_error(stdout, stderr) else f"exit_{code}"
-        return False, f"自定义引擎 `{name}` 失败（{detail}）", reason
+        return EngineInvocationResult(
+            ok=False,
+            output=f"自定义引擎 `{name}` 失败（{detail}）",
+            reason=reason,
+            engine=name,
+            model=selected_model,
+            duration_ms=duration_ms,
+        )
 
-    output = stdout or stderr
-    if not output:
-        return False, f"自定义引擎 `{name}` 返回空输出", "empty_output"
-    return True, truncate_output(output), "ok"
+    raw_output = stdout or stderr
+    if not raw_output:
+        return EngineInvocationResult(
+            ok=False,
+            output=f"自定义引擎 `{name}` 返回空输出",
+            reason="empty_output",
+            engine=name,
+            model=selected_model,
+            duration_ms=duration_ms,
+        )
+
+    final_text, usage = _finalize_cli_output(raw_output, name, selected_model, cfg, parse_json=True)
+    return EngineInvocationResult(
+        ok=True,
+        output=final_text,
+        reason="ok",
+        engine=name,
+        model=selected_model,
+        usage=usage,
+        duration_ms=duration_ms,
+    )
 
 
 def _collect_source_context(
@@ -386,13 +563,20 @@ def invoke_gemini_fallback(
     cfg: BridgeConfig,
     context_files: list[str] | None = None,
     handoff_path: str = "",
-) -> tuple[bool, str]:
+) -> EngineInvocationResult:
     """Fallback to Gemini REST API via stdlib urllib with HANDOFF and source context."""
+    started = time.monotonic()
+    model_name = cfg.gemini_fallback_model.strip()
     api_key = cfg.gemini_api_key.strip()
     if not is_api_key_configured(api_key):
-        return False, "GEMINI_API_KEY 未配置或仍为占位文本，无法启用 API 兜底。"
+        return EngineInvocationResult(
+            ok=False,
+            output="GEMINI_API_KEY 未配置或仍为占位文本，无法启用 API 兜底。",
+            reason="missing_api_key",
+            engine="gemini_api",
+            model=model_name,
+        )
 
-    model_name = cfg.gemini_fallback_model.strip()
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
 
     handoff_context = ""
@@ -443,18 +627,51 @@ def invoke_gemini_fallback(
     try:
         with urllib.request.urlopen(req, timeout=cfg.gemini_api_timeout_sec) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
+        duration_ms = int((time.monotonic() - started) * 1000)
         data = json.loads(raw)
         candidates = data.get("candidates") or []
         parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
         text = "\n".join(p.get("text", "") for p in parts if p.get("text")).strip()
         if not text:
-            return False, f"Gemini API 返回内容为空: {truncate_output(raw, 2000)}"
-        return True, truncate_output(text)
+            return EngineInvocationResult(
+                ok=False,
+                output=f"Gemini API 返回内容为空: {truncate_output(raw, 2000)}",
+                reason="empty_output",
+                engine="gemini_api",
+                model=model_name,
+                duration_ms=duration_ms,
+            )
+        usage = enrich_estimated_credits(
+            parse_gemini_usage(data), "gemini_api", model_name, cfg.credit_multipliers
+        )
+        return EngineInvocationResult(
+            ok=True,
+            output=truncate_output(text),
+            reason="ok",
+            engine="gemini_api",
+            model=model_name,
+            usage=usage,
+            duration_ms=duration_ms,
+        )
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
-        return False, f"Gemini API HTTP {exc.code}: {truncate_output(err_body, 2000)}"
+        return EngineInvocationResult(
+            ok=False,
+            output=f"Gemini API HTTP {exc.code}: {truncate_output(err_body, 2000)}",
+            reason=f"http_{exc.code}",
+            engine="gemini_api",
+            model=model_name,
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
     except Exception as exc:  # noqa: BLE001
-        return False, f"Gemini API 请求异常: {exc}"
+        return EngineInvocationResult(
+            ok=False,
+            output=f"Gemini API 请求异常: {exc}",
+            reason="request_error",
+            engine="gemini_api",
+            model=model_name,
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
 
 
 @dataclass(frozen=True)
@@ -468,6 +685,11 @@ class RelayResult:
     fallback_count: int
     reason: str
     output_chars: int
+    model: str = ""
+    duration_ms: int = 0
+    usage: UsageMetrics = field(default_factory=UsageMetrics)
+    changed_files: list[str] = field(default_factory=list)
+    fallback_trace: list[str] = field(default_factory=list)
 
 
 def _engine_display_name(engine_key: str, cfg: BridgeConfig) -> str:
@@ -492,6 +714,7 @@ def run_relay_execution(
     allow_dirty_fallback: bool = False,
 ) -> RelayResult:
     """Execute tasks across the configured relay chain with dirty-workspace protection."""
+    relay_started = time.monotonic()
     fallback_notes: list[str] = []
     chain = list(cfg.relay_chain)
 
@@ -501,21 +724,29 @@ def run_relay_execution(
         is_first = idx == 0
 
         if engine_key == "gemini_api":
-            ok, out = invoke_gemini_fallback(
+            res = invoke_gemini_fallback(
                 workspace,
                 task,
                 cfg,
                 context_files=context_files,
                 handoff_path=handoff_path,
             )
-            if ok:
+            if res.ok:
                 trace = "\n".join(f"- {n}" for n in fallback_notes)
+                receipt = format_receipt_banner(
+                    f"{tier_label} {display_name}",
+                    "",
+                    res.duration_ms,
+                    res.usage,
+                    changed_files=[],
+                    fallback_count=idx,
+                )
                 header = f"[实际执行层级: {tier_label} - {display_name}，请主大脑核查补丁并落盘]"
                 if write_handoff:
-                    handoff_body = f"**执行引擎**: {tier_label} - {display_name}\n\n"
+                    handoff_body = f"{receipt}\n\n**执行引擎**: {tier_label} - {display_name}\n\n"
                     if trace:
                         handoff_body += f"{trace}\n\n"
-                    handoff_body += out
+                    handoff_body += res.output
                     saved_path = update_handoff_section(
                         workspace,
                         3,
@@ -525,7 +756,10 @@ def run_relay_execution(
                         default_rel=cfg.handoff_path,
                     )
                     header += f" | 已写入 {saved_path} 模块三"
-                msg = f"{header}\n{trace}\n\n{out}" if trace else f"{header}\n\n{out}"
+                msg_parts = [receipt, header]
+                if trace:
+                    msg_parts.append(trace)
+                msg = "\n".join(msg_parts) + f"\n\n{res.output}"
                 return RelayResult(
                     ok=True,
                     message=msg,
@@ -533,32 +767,53 @@ def run_relay_execution(
                     tier=tier_label,
                     fallback_count=idx,
                     reason="ok",
-                    output_chars=len(out),
+                    output_chars=len(res.output),
+                    model=res.model,
+                    duration_ms=res.duration_ms,
+                    usage=res.usage,
+                    changed_files=[],
+                    fallback_trace=list(fallback_notes),
                 )
-            fallback_notes.append(f"{tier_label} ({display_name}) 失败原因: {out}")
+            fallback_notes.append(f"{tier_label} ({display_name}) 失败原因: {res.output}")
             continue
 
         git_before = get_git_status_snapshot(workspace)
         model_arg = primary_model if is_first else ""
 
         if engine_key == "qoder":
-            ok, out, reason = invoke_qoder(workspace, task, model_arg, cfg)
+            res = invoke_qoder(workspace, task, model_arg, cfg)
         elif engine_key == "workbuddy":
-            ok, out, reason = invoke_workbuddy(workspace, task, model_arg, "", cfg)
+            res = invoke_workbuddy(workspace, task, model_arg, "", cfg)
         elif engine_key in cfg.custom_engines:
-            ok, out, reason = invoke_custom_engine(engine_key, workspace, task, model_arg, cfg)
+            res = invoke_custom_engine(engine_key, workspace, task, model_arg, cfg)
         else:
-            ok, out, reason = False, f"接力链包含未知引擎 `{engine_key}`", "unknown_engine"
+            res = EngineInvocationResult(
+                ok=False,
+                output=f"接力链包含未知引擎 `{engine_key}`",
+                reason="unknown_engine",
+                engine=engine_key,
+            )
 
-        if ok:
+        git_after = get_git_status_snapshot(workspace)
+        git_diff = diff_git_snapshots(git_before, git_after)
+
+        if res.ok:
             trace = "\n".join(f"- {n}" for n in fallback_notes)
             suffix = " 自动接力" if idx > 0 else ""
+            receipt = format_receipt_banner(
+                f"{tier_label} {display_name}{suffix}",
+                res.model,
+                res.duration_ms,
+                res.usage,
+                changed_files=git_diff,
+                fallback_count=idx,
+            )
             header = f"[实际执行层级: {tier_label} - {display_name}{suffix}]"
             if write_handoff:
-                handoff_body = f"**执行引擎**: {tier_label} - {display_name}{suffix}\n\n"
+                handoff_body = f"{receipt}\n\n**执行引擎**: {tier_label} - {display_name}{suffix}\n\n"
                 if trace:
                     handoff_body += f"{trace}\n\n"
-                handoff_body += out
+                handoff_body += res.output
                 saved_path = update_handoff_section(
                     workspace,
                     3,
@@ -568,7 +823,10 @@ def run_relay_execution(
                     default_rel=cfg.handoff_path,
                 )
                 header += f" | 已写入 {saved_path} 模块三"
-            msg = f"{header}\n{trace}\n\n{out}" if trace else f"{header}\n\n{out}"
+            msg_parts = [receipt, header]
+            if trace:
+                msg_parts.append(trace)
+            msg = "\n".join(msg_parts) + f"\n\n{res.output}"
             return RelayResult(
                 ok=True,
                 message=msg,
@@ -576,16 +834,19 @@ def run_relay_execution(
                 tier=tier_label,
                 fallback_count=idx,
                 reason="ok",
-                output_chars=len(out),
+                output_chars=len(res.output),
+                model=res.model,
+                duration_ms=res.duration_ms,
+                usage=res.usage,
+                changed_files=git_diff,
+                fallback_trace=list(fallback_notes),
             )
 
-        git_after = get_git_status_snapshot(workspace)
-        dirty_diff = diff_git_snapshots(git_before, git_after)
-        fallback_notes.append(f"{tier_label} ({display_name}) 降级原因: {out}")
+        fallback_notes.append(f"{tier_label} ({display_name}) 降级原因: {res.output}")
 
-        if dirty_diff and reason not in ("missing_cli", "auth_or_quota") and not allow_dirty_fallback:
+        if git_diff and res.reason not in ("missing_cli", "auth_or_quota") and not allow_dirty_fallback:
             trace = "\n".join(f"- {n}" for n in fallback_notes)
-            dirty_list = "\n".join(f"  - `{line}`" for line in dirty_diff)
+            dirty_list = "\n".join(f"  - `{line}`" for line in git_diff)
             msg = (
                 f"[自动接力已熔断：检测到 {tier_label} ({display_name}) 失败前已修改工作区文件]\n"
                 f"为避免下一级引擎在半成品改动上叠加冲突，已停止继续自动接力（如需强制接力可传 `allow_dirty_fallback=True`）。\n\n"
@@ -600,6 +861,10 @@ def run_relay_execution(
                 fallback_count=idx,
                 reason="dirty_workspace_abort",
                 output_chars=0,
+                model=res.model,
+                duration_ms=int((time.monotonic() - relay_started) * 1000),
+                changed_files=git_diff,
+                fallback_trace=list(fallback_notes),
             )
 
     full_trace = "\n".join(f"- {n}" for n in fallback_notes)
@@ -611,4 +876,6 @@ def run_relay_execution(
         fallback_count=len(chain),
         reason="all_failed",
         output_chars=0,
+        duration_ms=int((time.monotonic() - relay_started) * 1000),
+        fallback_trace=list(fallback_notes),
     )

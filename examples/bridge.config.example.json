@@ -8,6 +8,13 @@
   "scan_engine": "doubao",
   "relay_chain": ["qoder", "workbuddy", "gemini_api"],
   "handoff_path": "HANDOFF.md",
+  "json_output_mode": true,
+  "credit_multipliers": {
+    "doubao": 0.01,
+    "qoder": 0.25,
+    "workbuddy": 0.25,
+    "gemini_api": 1.0
+  },
   "doubao_timeout_sec": 300,
   "coding_cli_timeout_sec": 600,
   "gemini_api_timeout_sec": 120,

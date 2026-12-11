@@ -57,21 +57,44 @@ def test_execute_with_workbuddy_passes_no_session_persistence(tmp_path: Path, mo
 
     out = execute_with_workbuddy(str(ws), "实现一个函数")
     assert "[execute_with_workbuddy 成功" in out
+    assert "[协作回执 |" in out
     assert "--no-session-persistence" in captured_cmds[0]
+    assert "--output-format" in captured_cmds[0]
 
 
-def test_execute_with_qoder_tier1_success(tmp_path: Path, monkeypatch) -> None:
+def test_execute_with_qoder_tier1_success_with_json_receipt(tmp_path: Path, monkeypatch) -> None:
     ws = _setup_workspace(tmp_path, monkeypatch)
     monkeypatch.setattr("local_cli_bridge.engines.resolve_cli", lambda _names: "qoderclicn.exe")
-    monkeypatch.setattr("local_cli_bridge.engines.get_git_status_snapshot", lambda _ws: [])
+    snapshots = iter([[], [" M src/api.py", " M tests/test_api.py"]])
+    monkeypatch.setattr("local_cli_bridge.engines.get_git_status_snapshot", lambda _ws: next(snapshots))
+    qoder_json = json.dumps(
+        {
+            "type": "result",
+            "subtype": "success",
+            "result": "Tier 1 Qoder done",
+            "total_credits": 0.5,
+            "usage": {"input_tokens": 800, "output_tokens": 200},
+        },
+        ensure_ascii=False,
+    )
     monkeypatch.setattr(
         "local_cli_bridge.engines.run_cli_subprocess",
-        lambda *_a, **_kw: (True, 0, "Tier 1 Qoder done", ""),
+        lambda *_a, **_kw: (True, 0, qoder_json, ""),
     )
 
     out = execute_with_qoder(str(ws), "修改接口")
+    assert "[协作回执 |" in out
+    assert "变动文件: 2" in out
+    assert "官方积分: 0.5" in out
+    assert "Tokens: in=800/out=200" in out
     assert "[实际执行层级: Tier 1 - Qoder CLI]" in out
     assert "Tier 1 Qoder done" in out
+
+    stats_lines = (tmp_path / "stats.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(stats_lines) == 1
+    entry = json.loads(stats_lines[0])
+    assert len(entry["changed_files"]) == 2
+    assert entry["usage"]["reported_credits"] == 0.5
 
 
 def test_execute_with_qoder_quota_fallbacks_to_workbuddy(tmp_path: Path, monkeypatch) -> None:

@@ -7,24 +7,79 @@ from pathlib import Path
 
 from local_cli_bridge.server import check_bridge_health, get_bridge_stats
 from local_cli_bridge.stats import StatsRecorder
+from local_cli_bridge.telemetry import UsageMetrics
 
 
 def test_stats_recorder_and_tool_summary(tmp_path: Path, monkeypatch) -> None:
     stats_file = tmp_path / "stats.jsonl"
     monkeypatch.setenv("BRIDGE_STATS_PATH", str(stats_file))
 
+    ws_a = tmp_path / "ws_a"
+    ws_b = tmp_path / "ws_b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+
     recorder = StatsRecorder(stats_file)
-    recorder.record("scan_with_doubao", "doubao", "scan", True, 120, output_chars=300)
-    recorder.record("execute_with_qoder", "workbuddy", "Tier 2", True, 450, fallback_count=1)
-    recorder.record("execute_with_qoder", "none", "none", False, 300, fallback_count=3, reason="all_failed")
+    recorder.record(
+        "scan_with_doubao",
+        "doubao",
+        "scan",
+        True,
+        120,
+        output_chars=300,
+        workspace=str(ws_a),
+        model="deepseek-v4",
+        task_summary="扫描代码",
+        usage=UsageMetrics(estimated_credits=0.01, usage_source="estimated"),
+    )
+    recorder.record(
+        "execute_with_qoder",
+        "workbuddy",
+        "Tier 2",
+        True,
+        450,
+        fallback_count=1,
+        workspace=str(ws_a),
+        model="glm-5.3",
+        task_summary="修改接口",
+        changed_files=[" M a.py", " M b.py"],
+        usage=UsageMetrics(
+            input_tokens=400,
+            output_tokens=150,
+            reported_credits=0.25,
+            estimated_credits=0.25,
+            usage_source="reported",
+        ),
+    )
+    recorder.record(
+        "execute_with_qoder",
+        "none",
+        "none",
+        False,
+        300,
+        fallback_count=3,
+        reason="all_failed",
+        workspace=str(ws_b),
+    )
 
     summary = json.loads(get_bridge_stats(limit=10))
     assert summary["total_calls"] == 3
     assert summary["success_calls"] == 2
     assert summary["fallback_triggered_calls"] == 2
+    assert summary["total_input_tokens"] == 400
+    assert summary["total_output_tokens"] == 150
+    assert summary["total_reported_credits"] == 0.25
+    assert summary["total_changed_files"] == 2
     assert summary["by_engine"]["doubao"] == 1
     assert summary["by_engine"]["workbuddy"] == 1
     assert len(summary["recent"]) == 3
+
+    md = get_bridge_stats(limit=10, workspace_dir=str(ws_a), since_minutes=60, format="markdown")
+    assert "### 协作分工与消耗战报" in md
+    assert "`scan_with_doubao`" in md
+    assert "改 2 文件" in md
+    assert "all_failed" not in md
+    assert "Antigravity 主大脑" in md
 
 
 def test_check_bridge_health_shallow_and_deep_redacts_tokens(tmp_path: Path, monkeypatch) -> None:
