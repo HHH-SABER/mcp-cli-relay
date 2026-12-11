@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local secrets & runtime state
+.env
+.env.*
+mcp_config.json
+bridge.config.json
+stats.jsonl
+
+# Generated handoff files in root (keep example template)
+HANDOFF.md
+!examples/HANDOFF.md
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "local-cli-bridge"
+version = "0.2.0"
+description = "Cross-platform stdio MCP bridge connecting Antigravity/Gemini to Doubao, Qoder, WorkBuddy, and custom coding CLIs with automatic fallback and handoff management."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+authors = [
+  { name = "HHH-SABER" }
+]
+keywords = ["mcp", "antigravity", "gemini", "doubao", "qoder", "workbuddy", "cli-bridge"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+]
+dependencies = [
+  "mcp>=1.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/HHH-SABER/mcp-cli-relay"
+Repository = "https://github.com/HHH-SABER/mcp-cli-relay"
+
+[project.scripts]
+local-cli-bridge = "local_cli_bridge.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

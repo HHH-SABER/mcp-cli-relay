@@ -1,0 +1,21 @@
+{
+  "doubao_model": "person-deepseek-v4-1-flash-261017",
+  "qoder_model": "MiniMax-M4",
+  "workbuddy_model": "glm-5.3",
+  "workbuddy_permission_mode": "acceptEdits",
+  "workbuddy_no_session_persistence": true,
+  "gemini_fallback_model": "gemini-4-hydrogen",
+  "relay_chain": ["qoder", "workbuddy", "gemini_api"],
+  "handoff_path": "HANDOFF.md",
+  "doubao_timeout_sec": 300,
+  "coding_cli_timeout_sec": 600,
+  "gemini_api_timeout_sec": 120,
+  "custom_engines": {
+    "codex": {
+      "executables": ["codex"],
+      "args": ["exec", "-C", "{workspace}", "-m", "{model}", "-"],
+      "timeout_sec": 600,
+      "model": ""
+    }
+  }
+}

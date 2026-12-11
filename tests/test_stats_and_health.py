@@ -1,0 +1,54 @@
+"""Unit tests for JSONL statistics recording and shallow/deep health checks."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from local_cli_bridge.server import check_bridge_health, get_bridge_stats
+from local_cli_bridge.stats import StatsRecorder
+
+
+def test_stats_recorder_and_tool_summary(tmp_path: Path, monkeypatch) -> None:
+    stats_file = tmp_path / "stats.jsonl"
+    monkeypatch.setenv("BRIDGE_STATS_PATH", str(stats_file))
+
+    recorder = StatsRecorder(stats_file)
+    recorder.record("scan_with_doubao", "doubao", "scan", True, 120, output_chars=300)
+    recorder.record("execute_with_qoder", "workbuddy", "Tier 2", True, 450, fallback_count=1)
+    recorder.record("execute_with_qoder", "none", "none", False, 300, fallback_count=3, reason="all_failed")
+
+    summary = json.loads(get_bridge_stats(limit=10))
+    assert summary["total_calls"] == 3
+    assert summary["success_calls"] == 2
+    assert summary["fallback_triggered_calls"] == 2
+    assert summary["by_engine"]["doubao"] == 1
+    assert summary["by_engine"]["workbuddy"] == 1
+    assert len(summary["recent"]) == 3
+
+
+def test_check_bridge_health_shallow_and_deep_redacts_tokens(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("BRIDGE_STATS_PATH", str(tmp_path / "stats.jsonl"))
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(
+        "local_cli_bridge.engines.resolve_cli",
+        lambda names: f"/mock/bin/{names[0]}",
+    )
+
+    shallow = json.loads(check_bridge_health(deep=False))
+    assert shallow["server"] == "local-cli-bridge"
+    assert shallow["clis"]["doubao"]["available"] is True
+    assert "version" not in shallow["clis"]["doubao"]
+
+    def fake_run(cmd, cwd=None, stdin_text=None, timeout_sec=0):  # noqa: ARG001
+        if "auth" in cmd:
+            return True, 0, "logged_in=true token=super_secret_token_value", ""
+        return True, 0, "1.2.3", ""
+
+    monkeypatch.setattr("local_cli_bridge.engines.run_cli_subprocess", fake_run)
+
+    deep = json.loads(check_bridge_health(deep=True))
+    assert deep["clis"]["doubao"]["version"]["summary"] == "1.2.3"
+    auth_summary = deep["clis"]["doubao"]["auth_status"]["summary"]
+    assert "super_secret_token_value" not in auth_summary
+    assert "token=***" in auth_summary
