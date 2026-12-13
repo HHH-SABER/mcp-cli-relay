@@ -20,6 +20,7 @@ env/
 .env
 .env.*
 mcp_config.json
+!plugin/mcp_config.json
 bridge.config.json
 stats.jsonl
 quotas.json
