@@ -18,7 +18,10 @@ def _setup_workspace(tmp_path: Path, monkeypatch) -> Path:
     ws = tmp_path / "repo"
     ws.mkdir()
     stats_file = tmp_path / "stats.jsonl"
+    quota_file = tmp_path / "quotas.json"
     monkeypatch.setenv("BRIDGE_STATS_PATH", str(stats_file))
+    monkeypatch.setenv("BRIDGE_QUOTA_PATH", str(quota_file))
+    monkeypatch.setenv("BRIDGE_RELAY_CHAIN", "qoder,workbuddy,gemini_api")
     return ws
 
 
@@ -198,6 +201,7 @@ def test_execute_with_qoder_tier3_gemini_injects_context_files(tmp_path: Path, m
 
 def test_custom_engine_in_relay_chain(tmp_path: Path, monkeypatch) -> None:
     ws = _setup_workspace(tmp_path, monkeypatch)
+    monkeypatch.delenv("BRIDGE_RELAY_CHAIN", raising=False)
     config_file = ws / "bridge.config.json"
     config_file.write_text(
         json.dumps(

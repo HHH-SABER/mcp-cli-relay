@@ -9,6 +9,8 @@ from pathlib import Path
 import shutil
 from typing import Any
 
+from .quota import default_quota_path
+
 MAX_OUTPUT_CHARS = 16000
 DOUBAO_TIMEOUT_SEC = 300
 CODING_CLI_TIMEOUT_SEC = 600
@@ -16,17 +18,26 @@ GEMINI_API_TIMEOUT_SEC = 120
 HEALTH_PROBE_TIMEOUT_SEC = 10
 
 DEFAULT_DOUBAO_MODEL = "person-deepseek-v4-1-flash-261017"
+DEFAULT_DOUBAO_SCAN_EFFORT = "medium"
+DEFAULT_DOUBAO_CODE_MODEL = "person-deepseek-v4-1-flash-261017"
+DEFAULT_DOUBAO_CODE_EFFORT = "max"
+DEFAULT_DOUBAO_CODE_PERMISSION_MODE = "always_allow"
 DEFAULT_QODER_MODEL = "MiniMax-M4"
-DEFAULT_WORKBUDDY_MODEL = "glm-5.3"
+DEFAULT_WORKBUDDY_MODEL = "glm-5.3-flash"
 DEFAULT_WORKBUDDY_PERMISSION_MODE = "acceptEdits"
 DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-4-hydrogen"
 DEFAULT_SCAN_ENGINE = "doubao"
-DEFAULT_RELAY_CHAIN: tuple[str, ...] = ("qoder", "workbuddy", "gemini_api")
+DEFAULT_RELAY_CHAIN: tuple[str, ...] = ("doubao_code", "workbuddy", "qoder", "gemini_api")
 DEFAULT_HANDOFF_REL_PATH = "HANDOFF.md"
 DEFAULT_CREDIT_MULTIPLIERS: dict[str, float] = {
     "doubao": 0.01,
-    "qoder": 0.25,
-    "workbuddy": 0.25,
+    "doubao_code": 0.05,
+    "person-deepseek-v4-1-flash-261017": 0.01,
+    "qoder": 0.16,
+    "MiniMax-M4": 0.16,
+    "workbuddy": 0.1,
+    "glm-5.3-flash": 0.08,
+    "glm-5.3": 0.25,
     "gemini_api": 1.0,
 }
 
@@ -96,6 +107,10 @@ class BridgeConfig:
     """Resolved runtime configuration for local-cli-bridge."""
 
     doubao_model: str = DEFAULT_DOUBAO_MODEL
+    doubao_scan_effort: str = DEFAULT_DOUBAO_SCAN_EFFORT
+    doubao_code_model: str = DEFAULT_DOUBAO_CODE_MODEL
+    doubao_code_effort: str = DEFAULT_DOUBAO_CODE_EFFORT
+    doubao_code_permission_mode: str = DEFAULT_DOUBAO_CODE_PERMISSION_MODE
     qoder_model: str = DEFAULT_QODER_MODEL
     workbuddy_model: str = DEFAULT_WORKBUDDY_MODEL
     workbuddy_permission_mode: str = DEFAULT_WORKBUDDY_PERMISSION_MODE
@@ -106,6 +121,7 @@ class BridgeConfig:
     relay_chain: tuple[str, ...] = DEFAULT_RELAY_CHAIN
     handoff_path: str = DEFAULT_HANDOFF_REL_PATH
     stats_path: Path = field(default_factory=default_stats_path)
+    quota_path: Path = field(default_factory=default_quota_path)
     doubao_timeout_sec: int = DOUBAO_TIMEOUT_SEC
     coding_cli_timeout_sec: int = CODING_CLI_TIMEOUT_SEC
     gemini_api_timeout_sec: int = GEMINI_API_TIMEOUT_SEC
@@ -270,6 +286,19 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
     doubao_model = os.environ.get(
         "DOUBAO_MODEL", str(file_data.get("doubao_model", DEFAULT_DOUBAO_MODEL))
     ).strip() or DEFAULT_DOUBAO_MODEL
+    doubao_scan_effort = os.environ.get(
+        "DOUBAO_SCAN_EFFORT", str(file_data.get("doubao_scan_effort", DEFAULT_DOUBAO_SCAN_EFFORT))
+    ).strip() or DEFAULT_DOUBAO_SCAN_EFFORT
+    doubao_code_model = os.environ.get(
+        "DOUBAO_CODE_MODEL", str(file_data.get("doubao_code_model", doubao_model))
+    ).strip() or DEFAULT_DOUBAO_CODE_MODEL
+    doubao_code_effort = os.environ.get(
+        "DOUBAO_CODE_EFFORT", str(file_data.get("doubao_code_effort", DEFAULT_DOUBAO_CODE_EFFORT))
+    ).strip() or DEFAULT_DOUBAO_CODE_EFFORT
+    doubao_code_perm = os.environ.get(
+        "DOUBAO_CODE_PERMISSION_MODE",
+        str(file_data.get("doubao_code_permission_mode", DEFAULT_DOUBAO_CODE_PERMISSION_MODE)),
+    ).strip() or DEFAULT_DOUBAO_CODE_PERMISSION_MODE
     qoder_model = os.environ.get(
         "QODER_MODEL", str(file_data.get("qoder_model", DEFAULT_QODER_MODEL))
     ).strip() or DEFAULT_QODER_MODEL
@@ -316,6 +345,11 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
     ).strip()
     stats_path = Path(raw_stats).expanduser() if raw_stats else default_stats_path()
 
+    raw_quota = os.environ.get(
+        "BRIDGE_QUOTA_PATH", str(file_data.get("quota_path", ""))
+    ).strip()
+    quota_path = Path(raw_quota).expanduser() if raw_quota else default_quota_path()
+
     doubao_timeout = _parse_int(
         os.environ.get("DOUBAO_TIMEOUT_SEC", file_data.get("doubao_timeout_sec")),
         DOUBAO_TIMEOUT_SEC,
@@ -342,6 +376,10 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
 
     return BridgeConfig(
         doubao_model=doubao_model,
+        doubao_scan_effort=doubao_scan_effort,
+        doubao_code_model=doubao_code_model,
+        doubao_code_effort=doubao_code_effort,
+        doubao_code_permission_mode=doubao_code_perm,
         qoder_model=qoder_model,
         workbuddy_model=workbuddy_model,
         workbuddy_permission_mode=workbuddy_perm,
@@ -352,6 +390,7 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
         relay_chain=relay_chain,
         handoff_path=handoff_path,
         stats_path=stats_path,
+        quota_path=quota_path,
         doubao_timeout_sec=doubao_timeout,
         coding_cli_timeout_sec=coding_timeout,
         gemini_api_timeout_sec=gemini_timeout,

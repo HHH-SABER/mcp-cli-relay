@@ -228,17 +228,27 @@ class StatsRecorder:
         limit: int = 20,
         workspace: str = "",
         since_minutes: int = 60,
+        quota_summary: str = "",
     ) -> str:
         """Render a Markdown collaboration breakdown and credit consumption report."""
         window = self._load_filtered_records(
             limit=limit, workspace=workspace, since_minutes=since_minutes
         )
         if not window:
-            return (
-                "### 协作分工与消耗战报\n\n"
-                "当前筛选范围内暂无外部 CLI 调用记录。\n\n"
-                "> 注：Antigravity 主大脑自身平台积分由宿主客户端管理，未暴露给本地桥接器，主大脑轮次请结合客户端额度查看。"
+            parts = [
+                "### 协作分工与消耗战报",
+                "",
+                "当前筛选范围内暂无外部 CLI 调用记录。",
+            ]
+            if quota_summary:
+                parts.extend(["", quota_summary])
+            parts.extend(
+                [
+                    "",
+                    "> 注：Antigravity 主大脑自身平台积分由宿主客户端管理，未暴露给本地桥接器，主大脑轮次请结合客户端额度查看。",
+                ]
             )
+            return "\n".join(parts)
 
         summary = self.summarize(limit=limit, workspace=workspace, since_minutes=since_minutes)
         lines = [
@@ -288,6 +298,12 @@ class StatsRecorder:
                     f"CLI 官方报告积分 `{summary['total_reported_credits']:g}`，"
                     f"参考倍率累计 `{summary['total_estimated_credits']:g}x`。"
                 ),
+            ]
+        )
+        if quota_summary:
+            lines.extend(["", quota_summary])
+        lines.extend(
+            [
                 "",
                 "> 注：Antigravity 主大脑自身平台积分由宿主客户端管理，未暴露给本地桥接器，主大脑轮次请结合客户端额度查看。",
             ]

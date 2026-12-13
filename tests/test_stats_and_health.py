@@ -84,6 +84,7 @@ def test_stats_recorder_and_tool_summary(tmp_path: Path, monkeypatch) -> None:
 
 def test_check_bridge_health_shallow_and_deep_redacts_tokens(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("BRIDGE_STATS_PATH", str(tmp_path / "stats.jsonl"))
+    monkeypatch.setenv("BRIDGE_QUOTA_PATH", str(tmp_path / "quotas.json"))
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setattr(
         "local_cli_bridge.engines.resolve_cli",
@@ -93,17 +94,37 @@ def test_check_bridge_health_shallow_and_deep_redacts_tokens(tmp_path: Path, mon
     shallow = json.loads(check_bridge_health(deep=False))
     assert shallow["server"] == "local-cli-bridge"
     assert shallow["clis"]["doubao"]["available"] is True
+    assert "quota_ledger" in shallow
     assert "version" not in shallow["clis"]["doubao"]
 
     def fake_run(cmd, cwd=None, stdin_text=None, timeout_sec=0):  # noqa: ARG001
         if "auth" in cmd:
             return True, 0, "logged_in=true token=super_secret_token_value", ""
+        if "model" in cmd and "list" in cmd:
+            return (
+                True,
+                0,
+                json.dumps(
+                    {
+                        "type": "result",
+                        "result": {
+                            "type": "model_list",
+                            "models": [{"id": "person-deepseek-v4-1-flash-261017"}],
+                        },
+                    }
+                ),
+                "",
+            )
+        if "--list-models" in cmd:
+            return True, 0, "MODEL\nMiniMax-M4\nGLM-5.3-Flash\n", ""
         return True, 0, "1.2.3", ""
 
     monkeypatch.setattr("local_cli_bridge.engines.run_cli_subprocess", fake_run)
 
     deep = json.loads(check_bridge_health(deep=True))
     assert deep["clis"]["doubao"]["version"]["summary"] == "1.2.3"
+    assert deep["clis"]["doubao"]["models_probe"]["configured_scan_model_available"] is True
+    assert deep["clis"]["qoder"]["models_probe"]["configured_model_available"] is True
     auth_summary = deep["clis"]["doubao"]["auth_status"]["summary"]
     assert "super_secret_token_value" not in auth_summary
     assert "token=***" in auth_summary

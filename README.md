@@ -25,7 +25,7 @@
 ## 核心特性
 
 - **全链路 CLI 可替换**：扫描引擎（`scan_engine` / `BRIDGE_SCAN_ENGINE`）与施工接力链（`relay_chain` / `BRIDGE_RELAY_CHAIN`）均支持接入 `custom_engines` 自定义命令行工具。
-- **可插拔接力链与自动降级**：默认按 `qoder -> workbuddy -> gemini_api` 三级接力；遇到缺失 CLI 或鉴权/额度不足时自动切换下一级，并在 API 兜底时自动注入核心源码上下文。
+- **可插拔接力链与智能额度调控（v0.4.0）**：支持按工作量与难度（`workload` / `difficulty`）结合本地动态额度账本自动排兵布阵（大工程量优先 `doubao_code`，中小工作量优先高响应 `workbuddy`，高难度硬骨头启用 `qoder`）；遇缺失 CLI 或额度不足自动降级，低余额自动降权让路。
 - **脏工作区熔断与只读监测**：上游编码 CLI 若已修改代码再异常退出或超时，默认立即熔断停止继续接力；只读扫描前后自动做 Git 快照比对并提示意外改动。
 - **跨平台进程树超时清理**：同时兼容 Windows（`CREATE_NEW_PROCESS_GROUP` + `taskkill /T`）与 macOS / Linux（`start_new_session` + `killpg`），杜绝子进程超时残留。
 - **原子化交接单管理**：基于 HTML 注释锚点 + 同目录临时文件原子替换更新 `HANDOFF.md`，支持追加模式（`append=True`）与工作区路径防穿越校验。
@@ -41,11 +41,12 @@ flowchart LR
     B -->|"只读摘要写入模块一"| H["HANDOFF.md"]
     H -->|"2. 窄视野规划"| A
     A -->|"原子清单写入模块二"| H
-    A -->|"3. 多文件施工"| C["execute_with_qoder (relay_chain)"]
-    C -->|"Tier 1"| Q["预设或自定义 CLI 1"]
-    Q -->|"缺少CLI/额度不足/干净失败"| W["Tier 2: 预设或自定义 CLI 2"]
-    W -->|"干净失败"| G["Tier 3: Gemini REST API"]
-    Q & W & G -->|"改动与自测写入模块三"| H
+    A -->|"3. 多文件施工"| C["execute_with_qoder (智能接力链)"]
+    C -->|"大工程/主力"| D["Doubao Code CLI"]
+    D -->|"失败/中小活优先"| W["WorkBuddy CLI"]
+    W -->|"高难度/兜底"| Q["Qoder CLI"]
+    Q -->|"干净失败"| G["Gemini REST API"]
+    D & W & Q & G -->|"写入模块三 + 自动记账"| H
 ```
 
 更多安全机制细节请参阅 [架构设计与安全机制说明](./docs/architecture.md)。
@@ -78,10 +79,12 @@ pip install -e ".[dev]"
         "GEMINI_API_KEY": "your_gemini_api_key_here",
         "GEMINI_FALLBACK_MODEL": "gemini-4-hydrogen",
         "DOUBAO_MODEL": "person-deepseek-v4-1-flash-261017",
+        "DOUBAO_SCAN_EFFORT": "medium",
+        "DOUBAO_CODE_EFFORT": "max",
         "QODER_MODEL": "MiniMax-M4",
-        "WORKBUDDY_MODEL": "glm-5.3",
+        "WORKBUDDY_MODEL": "glm-5.3-flash",
         "WORKBUDDY_PERMISSION_MODE": "acceptEdits",
-        "BRIDGE_RELAY_CHAIN": "qoder,workbuddy,gemini_api"
+        "BRIDGE_RELAY_CHAIN": "doubao_code,workbuddy,qoder,gemini_api"
       },
       "disabled": false
     }
@@ -102,11 +105,13 @@ pip install -e ".[dev]"
 
 | 工具名称 | 主要用途 | 关键参数 |
 | :--- | :--- | :--- |
-| `check_bridge_health` | 检查内置/自定义 CLI 可用性、接力链与 API Key 状态 | `deep: bool = False`（开启轻量版本/登录态探测） |
+| `check_bridge_health` | 检查内置/自定义 CLI 可用性、额度账本、接力链与 API Key 状态 | `deep: bool = False`（开启版本、登录态与可用模型列表核验） |
 | `scan_with_doubao` | 调用配置的只读扫描引擎（默认 Doubao，可替换为任意自定义 CLI）写入模块一 | `append: bool = False`, `handoff_path: str = ""` |
-| `execute_with_workbuddy` | 显式调用 WorkBuddy (`codebuddy`) 执行任务并写入模块三 | `append: bool = False`, `handoff_path: str = ""` |
-| `execute_with_qoder` | 按配置的 `relay_chain` 依次接力执行编码任务，含脏工作区熔断 | `context_files`, `allow_dirty_fallback`, `append`, `handoff_path` |
-| `get_bridge_stats` | 汇总调用次数、引擎分布、Tokens 与参考积分；`format="markdown"` 输出协作战报 | `limit`, `workspace_dir`, `since_minutes`, `format` |
+| `execute_with_doubao` | 显式调用豆包编码模式（默认 `DeepSeek V4.1 Flash --effort max`）执行大工程量施工 | `effort`, `append`, `handoff_path` |
+| `execute_with_workbuddy` | 显式调用 WorkBuddy (`codebuddy`, 默认 `glm-5.3-flash`) 执行中小工作量任务 | `append: bool = False`, `handoff_path: str = ""` |
+| `execute_with_qoder` | 按工作量/难度与剩余额度智能调度接力链执行编码任务，含脏工作区熔断 | `workload`, `difficulty`, `preferred_engine`, `context_files`, `allow_dirty_fallback` |
+| `manage_quota_budget` | 查询或校准各 CLI 账户池剩余积分与警戒阈值（`status` / `set`） | `action`, `engine`, `remaining`, `low_threshold`, `critical_threshold` |
+| `get_bridge_stats` | 汇总调用次数、引擎分布、Tokens、参考积分及各池子参考余量；`format="markdown"` 输出战报 | `limit`, `workspace_dir`, `since_minutes`, `format` |
 
 ---
 

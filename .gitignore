@@ -21,6 +21,7 @@ env/
 mcp_config.json
 bridge.config.json
 stats.jsonl
+quotas.json
 
 # Generated handoff files in root (keep example template)
 HANDOFF.md

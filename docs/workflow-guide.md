@@ -50,8 +50,16 @@
 [协作回执 | 引擎: Tier 1 Qoder CLI (MiniMax-M4) | 耗时: 12.4s | 变动文件: 3 | 官方积分: 0.25 | 参考倍率: 0.25x | Tokens: in=3200/out=850]
 ```
 
-- **真实用量提取**：开启 `"json_output_mode": true`（默认开启）时，自动从 Qoder / WorkBuddy 的 JSON 输出提取 `usage`、`total_credits`、`total_cost_usd`，从 Doubao 提取 `tool_calls` 次数，从 Gemini REST API 提取 `usageMetadata`。
-- **参考倍率折算**：可在 `bridge.config.json` 的 `credit_multipliers` 中按模型名或引擎名配置参考积分倍率；主大脑自身消耗的宿主平台积分因客户端不对外暴露，战报中会标注“以宿主客户端实际扣减为准”。
+- **真实用量提取**：开启 `"json_output_mode": true`（默认开启）时，自动从 Qoder / WorkBuddy 的 JSON 输出提取 `usage`、`total_credits`、`total_cost_usd`（含 WorkBuddy `providerData.rawUsage.credit`），从 Doubao 提取 `tool_calls` 次数，从 Gemini REST API 提取 `usageMetadata`。
+- **参考倍率折算与本地额度账本（v0.4.0）**：可在 `bridge.config.json` 的 `credit_multipliers` 中按模型名或引擎名配置参考积分倍率；通过 `manage_quota_budget(action="set", ...)` 登记初始余额后，每次执行都会自动扣减（优先采用官方返回积分，其次采用参考倍率），战报底部同步展示各池子参考余量。主大脑自身消耗的宿主平台积分因客户端不对外暴露，战报中会标注“以宿主客户端实际扣减为准”。
+
+### 智能额度调度策略（`(workload, difficulty)` + 水位保护）
+
+调用 `execute_with_qoder` 时可通过 `workload`（`"small"` / `"medium"` / `"large"` / `"auto"`）和 `difficulty`（`"normal"` / `"hard"`）自动选择最优顺位：
+
+- **`workload="large"`（大工程量）**：优先派出高余额主力（默认 `doubao_code`，如 `DeepSeek V4.1 Flash --effort max`），其次 `workbuddy` → `qoder`；
+- **`workload="small"` / `"medium"`（中小工作量）**：优先派出高响应引擎（默认 `workbuddy` / `glm-5.3-flash`）；当账本检测到其余额跌破 `low_threshold` 时，自动将主力池提至前面；
+- **`difficulty="hard"`（高难度硬骨头）**：优先启用精锐编码模型（默认 `qoder` / `MiniMax-M4`），并在发生 `auth_or_quota` 报错或余额跌破 `critical_threshold` 时自动退让降级。
 
 ---
 

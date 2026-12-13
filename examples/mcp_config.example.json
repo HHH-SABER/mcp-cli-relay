@@ -7,10 +7,12 @@
         "GEMINI_API_KEY": "your_gemini_api_key_here",
         "GEMINI_FALLBACK_MODEL": "gemini-4-hydrogen",
         "DOUBAO_MODEL": "person-deepseek-v4-1-flash-261017",
+        "DOUBAO_SCAN_EFFORT": "medium",
+        "DOUBAO_CODE_EFFORT": "max",
         "QODER_MODEL": "MiniMax-M4",
-        "WORKBUDDY_MODEL": "glm-5.3",
+        "WORKBUDDY_MODEL": "glm-5.3-flash",
         "WORKBUDDY_PERMISSION_MODE": "acceptEdits",
-        "BRIDGE_RELAY_CHAIN": "qoder,workbuddy,gemini_api"
+        "BRIDGE_RELAY_CHAIN": "doubao_code,workbuddy,qoder,gemini_api"
       },
       "disabled": false
     }

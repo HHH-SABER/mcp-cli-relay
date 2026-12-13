@@ -1,8 +1,12 @@
 # 多模型省额度路由规则
 
 1. 需了解陌生目录、全局搜索超过 3 个文件或总结长文档时，严禁直接遍历全库，优先调用 MCP 工具 `scan_with_doubao`，生成精简摘要并写入 `HANDOFF.md`。
-2. 完成架构规划与原子化清单后，多文件编码、重构或批量测试优先调用 `execute_with_qoder`（内置 Qoder -> WorkBuddy -> Gemini API 多级自动接力）；显式指定用 WorkBuddy 时调用 `execute_with_workbuddy`。
-3. 单行修复直接自行完成；每验收完一个独立功能，建议开启 New Conversation 重置上下文。
+2. 完成架构规划与原子化清单后，按工作量与难度智能分工调度：
+   - **大工程量 / 多文件脚手架 / 大批量重构与测试**：优先调用 `execute_with_doubao` 或 `execute_with_qoder(..., workload="large")`；
+   - **中小工作量 / 快速修 Bug / 局部改动**：优先调用 `execute_with_qoder(..., workload="small")` 或 `execute_with_workbuddy`（余额偏低时自动切回备用主力池）；
+   - **高难度硬骨头 / 常规引擎多次未解**：调用 `execute_with_qoder(..., difficulty="hard")` 动用精锐高性价比引擎。
+3. 如需校准本地动态额度账本，调用 `manage_quota_budget(action="set", ...)`。
+4. 单行修复直接自行完成；每验收完一个独立功能，建议开启 New Conversation 重置上下文。
 
 ## 特例铁律
 
@@ -16,5 +20,5 @@
 
 ## 协作过程透明化与结项战报约定
 
-- **过程中播报**：调用 `scan_with_doubao`、`execute_with_qoder` 或 `execute_with_workbuddy` 前，先用一句话说明派给了谁、要做什么；工具返回后，依据首行的 `[协作回执 | ...]` 如实简报实际命中的引擎、耗时、是否发生接力降级及变动文件数。
+- **过程中播报**：调用 `scan_with_doubao`、`execute_with_doubao`、`execute_with_qoder` 或 `execute_with_workbuddy` 前，先用一句话说明派给了谁、要做什么；工具返回后，依据首行的 `[协作回执 | ...]` 如实简报实际命中的引擎、耗时、是否发生接力降级及变动文件数。
 - **结项战报**：只要本轮任务调用过上述多模型桥接工具，收尾前调用 `get_bridge_stats(workspace_dir=<当前工作区>, since_minutes=60, format="markdown")`，在最终回复末尾附带「本次协作分工与消耗战报」表格，补齐主大脑负责的规划/终审轮次，并注明主大脑自身平台积分以客户端实际扣减为准。

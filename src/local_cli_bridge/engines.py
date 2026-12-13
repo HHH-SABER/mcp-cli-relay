@@ -22,6 +22,7 @@ from .handoff import (
     resolve_handoff_path,
     update_handoff_section,
 )
+from .quota import QuotaLedger
 from .runner import (
     diff_git_snapshots,
     get_git_status_snapshot,
@@ -77,8 +78,64 @@ def _run_probe_cmd(exe: str, args: list[str], timeout_sec: int) -> dict[str, obj
     }
 
 
+def _probe_doubao_models(exe: str, cfg: BridgeConfig) -> dict[str, object]:
+    """Probe available Doubao models via `doubao model list --json`."""
+    ok, code, stdout, stderr = run_cli_subprocess(
+        [exe, "model", "list", "--json"],
+        cwd=Path(exe).resolve().parent,
+        stdin_text="",
+        timeout_sec=cfg.health_probe_timeout_sec,
+    )
+    if not ok:
+        return {"ok": False, "exit_code": code, "available_models_count": 0}
+    raw = stdout or stderr
+    model_ids: set[str] = set()
+    for line in reversed(raw.splitlines()):
+        cleaned = line.strip()
+        if not (cleaned.startswith("{") and cleaned.endswith("}")):
+            continue
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError:
+            continue
+        result = parsed.get("result")
+        if isinstance(result, dict) and isinstance(result.get("models"), list):
+            for entry in result["models"]:
+                if isinstance(entry, dict) and entry.get("id"):
+                    model_ids.add(str(entry["id"]).strip())
+            break
+    return {
+        "ok": bool(model_ids),
+        "available_models_count": len(model_ids),
+        "configured_scan_model_available": cfg.doubao_model in model_ids if model_ids else None,
+        "configured_code_model_available": cfg.doubao_code_model in model_ids if model_ids else None,
+    }
+
+
+def _probe_qoder_models(exe: str, cfg: BridgeConfig) -> dict[str, object]:
+    """Probe available Qoder models via `qoderclicn --list-models`."""
+    ok, code, stdout, stderr = run_cli_subprocess(
+        [exe, "--list-models"],
+        cwd=Path(exe).resolve().parent,
+        stdin_text="",
+        timeout_sec=cfg.health_probe_timeout_sec,
+    )
+    if not ok:
+        return {"ok": False, "exit_code": code, "available_models_count": 0}
+    lines = [
+        line.strip()
+        for line in (stdout or stderr).splitlines()
+        if line.strip() and line.strip().upper() != "MODEL"
+    ]
+    return {
+        "ok": bool(lines),
+        "available_models_count": len(lines),
+        "configured_model_available": cfg.qoder_model in lines if lines else None,
+    }
+
+
 def probe_cli_health(cfg: BridgeConfig, deep: bool = False) -> dict[str, object]:
-    """Inspect CLI availability, config status, and optional deep version/auth probes."""
+    """Inspect CLI availability, quota ledger, config status, and optional deep probes."""
     doubao_path = resolve_cli(["doubao"])
     qoder_path = resolve_cli(["qoderclicn", "qodercn", "qodercli", "qoder"])
     workbuddy_path = resolve_cli(["codebuddy", "cbc"])
@@ -97,10 +154,12 @@ def probe_cli_health(cfg: BridgeConfig, deep: bool = False) -> dict[str, object]
             clis["doubao"]["auth_status"] = _run_probe_cmd(
                 doubao_path, ["auth", "status"], cfg.health_probe_timeout_sec
             )
+            clis["doubao"]["models_probe"] = _probe_doubao_models(doubao_path, cfg)
         if qoder_path:
             clis["qoder"]["version"] = _run_probe_cmd(
                 qoder_path, ["--version"], cfg.health_probe_timeout_sec
             )
+            clis["qoder"]["models_probe"] = _probe_qoder_models(qoder_path, cfg)
         if workbuddy_path:
             clis["workbuddy"]["version"] = _run_probe_cmd(
                 workbuddy_path, ["--version"], cfg.health_probe_timeout_sec
@@ -124,8 +183,13 @@ def probe_cli_health(cfg: BridgeConfig, deep: bool = False) -> dict[str, object]
         "gemini_api_key_configured": is_api_key_configured(cfg.gemini_api_key),
         "scan_engine": cfg.scan_engine,
         "relay_chain": list(cfg.relay_chain),
+        "quota_ledger": QuotaLedger(cfg.quota_path).snapshot(),
         "models": {
             "doubao_model": cfg.doubao_model,
+            "doubao_scan_effort": cfg.doubao_scan_effort,
+            "doubao_code_model": cfg.doubao_code_model,
+            "doubao_code_effort": cfg.doubao_code_effort,
+            "doubao_code_permission_mode": cfg.doubao_code_permission_mode,
             "qoder_model": cfg.qoder_model,
             "workbuddy_model": cfg.workbuddy_model,
             "workbuddy_permission_mode": cfg.workbuddy_permission_mode,
@@ -196,6 +260,8 @@ def invoke_doubao(
 
     prompt = _build_scan_prompt(task)
     cmd = [exe, "-C", str(workspace), "-p", "-", "--permission-mode", "ask_risky"]
+    if cfg.doubao_scan_effort:
+        cmd.extend(["--effort", cfg.doubao_scan_effort])
     if cfg.json_output_mode:
         cmd.extend(["--output-format", "json"])
     if selected_model:
@@ -231,6 +297,85 @@ def invoke_doubao(
         model=selected_model,
         usage=usage,
         changed_files=unexpected_changes,
+        duration_ms=duration_ms,
+    )
+
+
+def invoke_doubao_code(
+    workspace: Path,
+    task: str,
+    model: str,
+    effort: str,
+    cfg: BridgeConfig,
+) -> EngineInvocationResult:
+    """Run Doubao CLI in coding mode (`--permission-mode always_allow`, default `--effort max`)."""
+    started = time.monotonic()
+    selected_model = model.strip() or cfg.doubao_code_model
+    selected_effort = effort.strip() or cfg.doubao_code_effort
+    exe = resolve_cli(["doubao"])
+    if not exe:
+        return EngineInvocationResult(
+            ok=False,
+            output="未找到 `doubao` CLI，请确认已全局安装 `@bytedance/doubao-cli` 且在 PATH 中。",
+            reason="missing_cli",
+            engine="doubao_code",
+            model=selected_model,
+        )
+
+    cmd = [
+        exe,
+        "-C",
+        str(workspace),
+        "-p",
+        "-",
+        "--permission-mode",
+        cfg.doubao_code_permission_mode,
+    ]
+    if selected_effort:
+        cmd.extend(["--effort", selected_effort])
+    if cfg.json_output_mode:
+        cmd.extend(["--output-format", "json"])
+    if selected_model:
+        cmd.extend(["--model", selected_model])
+
+    ok, code, stdout, stderr = run_cli_subprocess(
+        cmd, workspace, task.strip(), cfg.coding_cli_timeout_sec
+    )
+    duration_ms = int((time.monotonic() - started) * 1000)
+
+    if not ok:
+        detail = stderr or stdout or f"退出码 {code}"
+        reason = "auth_or_quota" if looks_like_auth_or_quota_error(stdout, stderr) else f"exit_{code}"
+        return EngineInvocationResult(
+            ok=False,
+            output=f"Doubao Code CLI 失败（{detail}）",
+            reason=reason,
+            engine="doubao_code",
+            model=selected_model,
+            duration_ms=duration_ms,
+        )
+
+    raw_output = stdout or stderr
+    if not raw_output:
+        return EngineInvocationResult(
+            ok=False,
+            output="Doubao Code CLI 返回空输出",
+            reason="empty_output",
+            engine="doubao_code",
+            model=selected_model,
+            duration_ms=duration_ms,
+        )
+
+    final_text, usage = _finalize_cli_output(
+        raw_output, "doubao_code", selected_model, cfg, parse_json=cfg.json_output_mode
+    )
+    return EngineInvocationResult(
+        ok=True,
+        output=final_text,
+        reason="ok",
+        engine="doubao_code",
+        model=selected_model,
+        usage=usage,
         duration_ms=duration_ms,
     )
 
@@ -693,6 +838,8 @@ class RelayResult:
 
 
 def _engine_display_name(engine_key: str, cfg: BridgeConfig) -> str:
+    if engine_key == "doubao_code":
+        return f"Doubao Code CLI ({cfg.doubao_code_effort})"
     if engine_key == "qoder":
         return "Qoder CLI"
     if engine_key == "workbuddy":
@@ -700,6 +847,83 @@ def _engine_display_name(engine_key: str, cfg: BridgeConfig) -> str:
     if engine_key == "gemini_api":
         return f"Gemini API ({cfg.gemini_fallback_model})"
     return f"Custom CLI ({engine_key})"
+
+
+def _deduct_ledger_for_result(ledger: QuotaLedger, engine: str, res: EngineInvocationResult) -> None:
+    """Deduct spent credits from the quota ledger using reported or estimated figures."""
+    if not res.ok:
+        if res.reason == "auth_or_quota":
+            ledger.mark_exhausted(engine)
+        return
+    if res.usage.reported_credits is not None and res.usage.reported_credits > 0:
+        ledger.deduct(engine, res.usage.reported_credits, source="reported")
+    elif res.usage.estimated_credits is not None and res.usage.estimated_credits > 0:
+        ledger.deduct(engine, res.usage.estimated_credits, source="estimated")
+
+
+def select_smart_relay_chain(
+    cfg: BridgeConfig,
+    ledger: QuotaLedger,
+    workload: str = "auto",
+    difficulty: str = "normal",
+    preferred_engine: str = "",
+) -> tuple[list[str], str]:
+    """Choose and reorder relay engines based on workload, difficulty, and quota health."""
+    configured = list(cfg.relay_chain)
+    wl = (workload or "auto").strip().lower()
+    diff = (difficulty or "normal").strip().lower()
+    pref = (preferred_engine or "").strip()
+
+    def _merge_baseline(priority_core: list[str]) -> list[str]:
+        extras = [e for e in configured if e not in priority_core and e != "gemini_api"]
+        tail = ["gemini_api"] if ("gemini_api" in configured or "gemini_api" in priority_core) else []
+        return [*priority_core, *extras, *tail]
+
+    if pref:
+        baseline = [pref, *[e for e in configured if e != pref]]
+        base_reason = f"显式指定优先引擎 `{pref}`"
+    elif diff == "hard":
+        baseline = _merge_baseline(["qoder", "doubao_code", "workbuddy"])
+        base_reason = "高难度任务优先启用精锐 Qoder"
+    elif wl == "large":
+        baseline = _merge_baseline(["doubao_code", "workbuddy", "qoder"])
+        base_reason = "大工程量任务优先使用豆包主力池"
+    elif wl in ("small", "medium"):
+        baseline = _merge_baseline(["workbuddy", "doubao_code", "qoder"])
+        base_reason = "中小工作量优先使用高响应 WorkBuddy"
+    else:
+        baseline = list(configured)
+        base_reason = ""
+
+    non_api = [e for e in baseline if e != "gemini_api"]
+    api_tail = [e for e in baseline if e == "gemini_api"]
+
+    healthy_bucket: list[str] = []
+    low_bucket: list[str] = []
+    critical_bucket: list[str] = []
+    demoted_notes: list[str] = []
+
+    for engine in non_api:
+        status = ledger.get_status(engine)
+        if status in ("critical", "exhausted"):
+            critical_bucket.append(engine)
+            demoted_notes.append(f"`{engine}` 处于 {status}")
+        elif status == "low":
+            if diff == "hard" and engine == "qoder":
+                healthy_bucket.append(engine)
+            else:
+                low_bucket.append(engine)
+                demoted_notes.append(f"`{engine}` 余额偏低")
+        else:
+            healthy_bucket.append(engine)
+
+    final_chain = [*healthy_bucket, *low_bucket, *critical_bucket, *api_tail]
+    reasons: list[str] = []
+    if base_reason:
+        reasons.append(base_reason)
+    if final_chain != baseline and demoted_notes:
+        reasons.append("因 " + "、".join(demoted_notes) + "，已动态调整顺位")
+    return final_chain, "；".join(reasons)
 
 
 def run_relay_execution(
@@ -712,11 +936,22 @@ def run_relay_execution(
     handoff_path: str = "",
     context_files: list[str] | None = None,
     allow_dirty_fallback: bool = False,
+    workload: str = "auto",
+    difficulty: str = "normal",
+    preferred_engine: str = "",
 ) -> RelayResult:
-    """Execute tasks across the configured relay chain with dirty-workspace protection."""
+    """Execute tasks across a smart quota-aware relay chain with dirty-workspace protection."""
     relay_started = time.monotonic()
+    ledger = QuotaLedger(cfg.quota_path)
+    chain, routing_reason = select_smart_relay_chain(
+        cfg,
+        ledger,
+        workload=workload,
+        difficulty=difficulty,
+        preferred_engine=preferred_engine,
+    )
     fallback_notes: list[str] = []
-    chain = list(cfg.relay_chain)
+    routing_banner = f"[智能路由: {routing_reason} | 顺位: {' -> '.join(chain)}]" if routing_reason else ""
 
     for idx, engine_key in enumerate(chain):
         tier_label = f"Tier {idx + 1}"
@@ -731,6 +966,7 @@ def run_relay_execution(
                 context_files=context_files,
                 handoff_path=handoff_path,
             )
+            _deduct_ledger_for_result(ledger, engine_key, res)
             if res.ok:
                 trace = "\n".join(f"- {n}" for n in fallback_notes)
                 receipt = format_receipt_banner(
@@ -756,9 +992,7 @@ def run_relay_execution(
                         default_rel=cfg.handoff_path,
                     )
                     header += f" | 已写入 {saved_path} 模块三"
-                msg_parts = [receipt, header]
-                if trace:
-                    msg_parts.append(trace)
+                msg_parts = [p for p in (receipt, routing_banner, header, trace) if p]
                 msg = "\n".join(msg_parts) + f"\n\n{res.output}"
                 return RelayResult(
                     ok=True,
@@ -780,7 +1014,9 @@ def run_relay_execution(
         git_before = get_git_status_snapshot(workspace)
         model_arg = primary_model if is_first else ""
 
-        if engine_key == "qoder":
+        if engine_key == "doubao_code":
+            res = invoke_doubao_code(workspace, task, model_arg, "", cfg)
+        elif engine_key == "qoder":
             res = invoke_qoder(workspace, task, model_arg, cfg)
         elif engine_key == "workbuddy":
             res = invoke_workbuddy(workspace, task, model_arg, "", cfg)
@@ -794,6 +1030,7 @@ def run_relay_execution(
                 engine=engine_key,
             )
 
+        _deduct_ledger_for_result(ledger, engine_key, res)
         git_after = get_git_status_snapshot(workspace)
         git_diff = diff_git_snapshots(git_before, git_after)
 
@@ -823,9 +1060,7 @@ def run_relay_execution(
                     default_rel=cfg.handoff_path,
                 )
                 header += f" | 已写入 {saved_path} 模块三"
-            msg_parts = [receipt, header]
-            if trace:
-                msg_parts.append(trace)
+            msg_parts = [p for p in (receipt, routing_banner, header, trace) if p]
             msg = "\n".join(msg_parts) + f"\n\n{res.output}"
             return RelayResult(
                 ok=True,
