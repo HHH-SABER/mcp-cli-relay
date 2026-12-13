@@ -6,6 +6,21 @@ from dataclasses import dataclass, replace
 import json
 from typing import Any
 
+DEFAULT_CREDITS_PER_MINUTE: dict[str, float] = {
+    "doubao": 0.05,
+    "doubao_code": 0.1,
+    "workbuddy": 8.0,
+    "qoder": 3.5,
+    "gemini_api": 0.2,
+}
+
+DEFAULT_CREDITS_PER_1K_TOKENS: dict[str, float] = {
+    "workbuddy": 0.075,
+    "qoder": 0.03,
+}
+
+_NO_BACKEND_REASONS = frozenset({"missing_cli", "auth_or_quota", "unknown_engine", "missing_api_key"})
+
 
 @dataclass(frozen=True)
 class UsageMetrics:
@@ -104,7 +119,15 @@ def _extract_result_and_extra_credits(raw_stdout: str) -> tuple[dict[str, Any] |
     except json.JSONDecodeError:
         pass
 
-    for line in reversed(cleaned.splitlines()):
+    payload: dict[str, Any] | None = None
+    credit_sum = 0.0
+    seen_credit = False
+    last_usage_obj: dict[str, Any] | None = None
+    last_model_usage: dict[str, Any] | None = None
+    last_total_credits: float | None = None
+    last_total_cost: float | None = None
+
+    for line in cleaned.splitlines():
         candidate = line.strip()
         if not (candidate.startswith("{") and candidate.endswith("}")):
             continue
@@ -112,8 +135,49 @@ def _extract_result_and_extra_credits(raw_stdout: str) -> tuple[dict[str, Any] |
             parsed = json.loads(candidate)
         except json.JSONDecodeError:
             continue
-        if isinstance(parsed, dict) and "result" in parsed:
-            return parsed, None
+        if not isinstance(parsed, dict):
+            continue
+
+        provider_data = parsed.get("providerData")
+        if isinstance(provider_data, dict):
+            raw_usage = provider_data.get("rawUsage")
+            if isinstance(raw_usage, dict):
+                cred = _to_float(raw_usage.get("credit"))
+                if cred is not None:
+                    credit_sum += cred
+                    seen_credit = True
+
+        if isinstance(parsed.get("usage"), dict):
+            last_usage_obj = parsed["usage"]
+        if isinstance(parsed.get("modelUsage"), dict):
+            last_model_usage = parsed["modelUsage"]
+        if _to_float(parsed.get("total_credits")) is not None:
+            last_total_credits = _to_float(parsed.get("total_credits"))
+        if _to_float(parsed.get("total_cost_usd")) is not None:
+            last_total_cost = _to_float(parsed.get("total_cost_usd"))
+
+        if "result" in parsed:
+            payload = parsed
+
+    extra = round(credit_sum, 6) if seen_credit else None
+    if payload is not None:
+        return payload, extra
+
+    if any(
+        x is not None
+        for x in (last_usage_obj, last_model_usage, last_total_credits, last_total_cost, extra)
+    ):
+        synthetic: dict[str, Any] = {"result": ""}
+        if last_usage_obj is not None:
+            synthetic["usage"] = last_usage_obj
+        if last_model_usage is not None:
+            synthetic["modelUsage"] = last_model_usage
+        if last_total_credits is not None:
+            synthetic["total_credits"] = last_total_credits
+        if last_total_cost is not None:
+            synthetic["total_cost_usd"] = last_total_cost
+        return synthetic, extra
+
     return None, None
 
 
@@ -279,6 +343,73 @@ def enrich_estimated_credits(
         estimated_credits=round(weight, 4),
         usage_source=new_source,
     )
+
+
+def compute_deduction_amount(
+    usage: UsageMetrics,
+    engine: str,
+    model: str,  # noqa: ARG001
+    duration_ms: int,
+    ok: bool,
+    reason: str = "",
+    learned_rates: dict[str, Any] | None = None,
+) -> tuple[float, str]:
+    """Compute credits to deduct and source tag for succeeded, failed, or timed-out runs."""
+    if usage.reported_credits is not None and usage.reported_credits > 0:
+        return round(float(usage.reported_credits), 4), "reported"
+
+    pool = "doubao" if (engine or "").strip() == "doubao_code" else (engine or "").strip()
+    rates = learned_rates if isinstance(learned_rates, dict) else {}
+
+    learned_per_1k = _to_float(rates.get("credits_per_1k_tokens"))
+    if learned_per_1k is not None and learned_per_1k <= 0:
+        learned_per_1k = None
+
+    learned_per_min = _to_float(rates.get("credits_per_minute"))
+    if learned_per_min is not None and learned_per_min <= 0:
+        learned_per_min = None
+
+    learned_per_tool = _to_float(rates.get("credits_per_tool_call"))
+    if learned_per_tool is not None and learned_per_tool <= 0:
+        learned_per_tool = None
+
+    total_tokens = usage.total_tokens
+    if total_tokens is None and (usage.input_tokens is not None or usage.output_tokens is not None):
+        total_tokens = (usage.input_tokens or 0) + (usage.output_tokens or 0)
+
+    if not ok:
+        if reason in _NO_BACKEND_REASONS:
+            return 0.0, "none"
+
+        if total_tokens is not None and total_tokens > 0:
+            per_1k = learned_per_1k or DEFAULT_CREDITS_PER_1K_TOKENS.get(pool)
+            if per_1k is not None and per_1k > 0:
+                amount = round(max(0.01, (total_tokens / 1000.0) * per_1k), 4)
+                return amount, "token_estimated"
+
+        if duration_ms >= 5000:
+            per_min = (
+                learned_per_min
+                or DEFAULT_CREDITS_PER_MINUTE.get(engine)
+                or DEFAULT_CREDITS_PER_MINUTE.get(pool)
+                or 0.1
+            )
+            amount = round(max(0.01, (duration_ms / 60000.0) * per_min), 4)
+            return amount, "timeout_estimated"
+
+        return 0.0, "none"
+
+    if total_tokens is not None and total_tokens > 0 and learned_per_1k is not None:
+        amount = round(max(0.01, (total_tokens / 1000.0) * learned_per_1k), 4)
+        return amount, "token_estimated"
+
+    if usage.estimated_credits is not None and usage.estimated_credits > 0:
+        base_est = float(usage.estimated_credits)
+        if learned_per_tool is not None and usage.tool_calls_count is not None and usage.tool_calls_count > 0:
+            base_est = max(base_est, float(usage.tool_calls_count) * learned_per_tool)
+        return round(base_est, 4), "estimated"
+
+    return 0.0, "none"
 
 
 def format_receipt_banner(

@@ -168,3 +168,192 @@ def test_execute_with_qoder_smart_routing_deducts_real_workbuddy_credit(tmp_path
 
     status = json.loads(manage_quota_budget(action="status"))
     assert status["pools"]["workbuddy"]["remaining"] == 492.33
+
+
+def test_cross_session_reconciliation_and_idempotency(tmp_path: Path, monkeypatch) -> None:
+    stats_file = tmp_path / "stats.jsonl"
+    quota_file = tmp_path / "quotas.json"
+    ws_a = tmp_path / "ws_a"
+    ws_b = tmp_path / "ws_b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    monkeypatch.setenv("BRIDGE_STATS_PATH", str(stats_file))
+    monkeypatch.setenv("BRIDGE_QUOTA_PATH", str(quota_file))
+
+    manage_quota_budget(action="set", engine="workbuddy", remaining=434.65)
+
+    from local_cli_bridge.stats import StatsRecorder
+    from local_cli_bridge.telemetry import UsageMetrics
+
+    recorder = StatsRecorder(stats_file)
+    recorder.record(
+        "execute_with_workbuddy",
+        "workbuddy",
+        "direct",
+        True,
+        60000,
+        workspace=str(ws_a),
+        model="glm-5.3-flash",
+        task_summary="会话 A 任务",
+        usage=UsageMetrics(reported_credits=10.5, usage_source="reported"),
+        event_id="evt-sess-a",
+        session_id="session-alpha",
+        deducted_credits=10.5,
+        deduct_source="reported",
+    )
+    recorder.record(
+        "execute_with_qoder",
+        "workbuddy",
+        "Tier 2",
+        True,
+        30000,
+        workspace=str(ws_b),
+        model="glm-5.3",
+        task_summary="会话 B 任务",
+        usage=UsageMetrics(reported_credits=4.15, usage_source="reported"),
+        event_id="evt-sess-b",
+        session_id="session-beta",
+        deducted_credits=4.15,
+        deduct_source="reported",
+    )
+
+    first = json.loads(manage_quota_budget(action="status"))
+    assert first["reconcile_info"]["reconciled_events"] == 2
+    assert first["pools"]["workbuddy"]["remaining"] == 420.0
+    assert first["pools"]["workbuddy"]["sessions_count_since_calibration"] == 2
+
+    # Second status/reconcile call must be idempotent and never double-deduct
+    second = json.loads(manage_quota_budget(action="reconcile"))
+    assert second["reconciled"]["reconciled_events"] == 0
+    assert second["snapshot"]["pools"]["workbuddy"]["remaining"] == 420.0
+
+    stats_summary = json.loads(get_bridge_stats(workspace_dir=str(ws_a), since_calibration=True))
+    assert stats_summary["cross_session_since_calibration"]["sessions_count"] == 2
+    assert stats_summary["cross_session_since_calibration"]["total_deducted_credits"] == 14.65
+
+
+def test_timed_out_tier1_attempt_deducts_and_records_before_fallback(tmp_path: Path, monkeypatch) -> None:
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    stats_file = tmp_path / "stats.jsonl"
+    quota_file = tmp_path / "quotas.json"
+    monkeypatch.setenv("BRIDGE_STATS_PATH", str(stats_file))
+    monkeypatch.setenv("BRIDGE_QUOTA_PATH", str(quota_file))
+    monkeypatch.setenv("BRIDGE_SESSION_ID", "session-timeout-test")
+    monkeypatch.setenv("BRIDGE_RELAY_CHAIN", "qoder,workbuddy,gemini_api")
+
+    manage_quota_budget(action="set", engine="qoder", remaining=329.0)
+    manage_quota_budget(action="set", engine="workbuddy", remaining=434.65)
+    manage_quota_budget(action="set", engine="doubao", remaining=7727.0)
+
+    monkeypatch.setattr(
+        "local_cli_bridge.engines.resolve_cli",
+        lambda names: "qoderclicn.exe" if "qoder" in names[0] else "codebuddy.cmd",
+    )
+    monkeypatch.setattr("local_cli_bridge.engines.get_git_status_snapshot", lambda _ws: [])
+
+    from local_cli_bridge.engines import EngineInvocationResult
+
+    monkeypatch.setattr(
+        "local_cli_bridge.engines.invoke_qoder",
+        lambda *_a, **_kw: EngineInvocationResult(
+            ok=False,
+            output="Qoder CLI 失败（执行超时（超过 600 秒）。）",
+            reason="exit_-1",
+            engine="qoder",
+            model="MiniMax-M4",
+            duration_ms=600000,
+        ),
+    )
+    wb_events = [
+        {
+            "type": "message",
+            "role": "assistant",
+            "providerData": {"rawUsage": {"credit": 6.5}},
+            "content": [{"type": "output_text", "text": "接力完成"}],
+        },
+        {
+            "type": "result",
+            "subtype": "success",
+            "result": "接力完成",
+            "usage": {"input_tokens": 10000, "output_tokens": 500},
+        },
+    ]
+    monkeypatch.setattr(
+        "local_cli_bridge.engines.run_cli_subprocess",
+        lambda *_a, **_kw: (True, 0, json.dumps(wb_events, ensure_ascii=False), ""),
+    )
+
+    out = execute_with_qoder(str(ws), "高难度修复", preferred_engine="qoder")
+    assert "WorkBuddy CLI 自动接力" in out
+
+    status = json.loads(manage_quota_budget(action="status"))
+    # Qoder timed out for 10 min -> 10 * 3.5 = 35.0 timeout_estimated deducted
+    assert status["pools"]["qoder"]["remaining"] == 294.0
+    assert status["pools"]["qoder"]["last_deduct_source"] == "timeout_estimated"
+    assert status["pools"]["workbuddy"]["remaining"] == 428.15
+
+    lines = stats_file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    records = [json.loads(line) for line in lines]
+    assert records[0]["engine"] == "qoder"
+    assert records[0]["is_relay_attempt"] is True
+    assert records[0]["deducted_credits"] == 35.0
+    assert records[1]["engine"] == "workbuddy"
+    assert records[1]["deducted_credits"] == 6.5
+
+
+def test_rate_learning_calibration_drift_and_manual_deduct(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("BRIDGE_STATS_PATH", str(tmp_path / "stats.jsonl"))
+    monkeypatch.setenv("BRIDGE_QUOTA_PATH", str(tmp_path / "quotas.json"))
+
+    manage_quota_budget(action="set", engine="workbuddy", remaining=450.0)
+    ledger = QuotaLedger(tmp_path / "quotas.json")
+    ledger.deduct(
+        "workbuddy",
+        12.0,
+        source="reported",
+        event_id="evt-learn-1",
+        session_id="s-learn",
+        usage_sample={"duration_ms": 120000, "total_tokens": 100000},
+    )
+    rates = ledger.get_learned_rates("workbuddy")
+    assert rates["sample_count"] == 1
+    assert rates["credits_per_minute"] == 6.0
+    assert rates["credits_per_1k_tokens"] == 0.12
+
+    cal = json.loads(
+        manage_quota_budget(action="set", engine="workbuddy", remaining=434.65, note="人工截图标定")
+    )
+    assert cal["updated"]["previous_expected_remaining"] == 438.0
+    assert cal["updated"]["drift"] == -3.35
+    assert len(cal["updated"]["calibration_history"]) == 2
+
+    deducted = json.loads(
+        manage_quota_budget(action="deduct", engine="workbuddy", amount=4.65, note="桌面端独立对话")
+    )
+    assert deducted["ok"] is True
+    assert deducted["updated"]["remaining"] == 430.0
+
+    # Reconcile must not double-deduct the manual entry already applied
+    rec = json.loads(manage_quota_budget(action="reconcile"))
+    assert rec["reconciled"]["reconciled_events"] == 0
+    assert rec["snapshot"]["pools"]["workbuddy"]["remaining"] == 430.0
+
+
+def test_concurrent_quota_deductions_are_lossless(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    ledger = QuotaLedger(tmp_path / "quotas.json")
+    ledger.calibrate("qoder", 100.0)
+
+    def _worker(idx: int) -> None:
+        ledger.deduct("qoder", 1.5, source="reported", event_id=f"conc-{idx}", session_id=f"s-{idx % 3}")
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(_worker, range(20)))
+
+    snap = ledger.snapshot()
+    assert snap["pools"]["qoder"]["remaining"] == 70.0
+    assert snap["pools"]["qoder"]["spent_since_calibration"] == 30.0
+    assert snap["pools"]["qoder"]["sessions_count_since_calibration"] == 3

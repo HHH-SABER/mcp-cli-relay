@@ -7,8 +7,10 @@ import json
 from pathlib import Path
 import re
 import time
+from typing import Any
 import urllib.error
 import urllib.request
+import uuid
 
 from . import __version__
 from .config import (
@@ -30,8 +32,10 @@ from .runner import (
     run_cli_subprocess,
     truncate_output,
 )
+from .stats import current_session_id
 from .telemetry import (
     UsageMetrics,
+    compute_deduction_amount,
     enrich_estimated_credits,
     format_receipt_banner,
     parse_cli_json_output,
@@ -239,6 +243,19 @@ def _finalize_cli_output(
     return truncate_output(text), enriched
 
 
+def _parse_partial_usage(
+    raw_output: str,
+    engine: str,
+    model: str,
+    cfg: BridgeConfig,
+) -> UsageMetrics:
+    """Best-effort usage extraction from partial CLI stdout on failed or timed-out runs."""
+    if not (raw_output or "").strip() or not cfg.json_output_mode:
+        return UsageMetrics()
+    _, usage = parse_cli_json_output(raw_output)
+    return enrich_estimated_credits(usage, engine, model, cfg.credit_multipliers)
+
+
 def invoke_doubao(
     workspace: Path,
     task: str,
@@ -275,12 +292,14 @@ def invoke_doubao(
 
     if not ok:
         detail = stderr or stdout or f"退出码 {code}"
+        partial_usage = _parse_partial_usage(stdout, "doubao", selected_model, cfg)
         return EngineInvocationResult(
             ok=False,
             output=f"豆包 CLI 执行失败（退出码 {code}）: {truncate_output(detail, 4000)}",
             reason="auth_or_quota" if looks_like_auth_or_quota_error(stdout, stderr) else f"exit_{code}",
             engine="doubao",
             model=selected_model,
+            usage=partial_usage,
             changed_files=unexpected_changes,
             duration_ms=duration_ms,
         )
@@ -346,12 +365,14 @@ def invoke_doubao_code(
     if not ok:
         detail = stderr or stdout or f"退出码 {code}"
         reason = "auth_or_quota" if looks_like_auth_or_quota_error(stdout, stderr) else f"exit_{code}"
+        partial_usage = _parse_partial_usage(stdout, "doubao_code", selected_model, cfg)
         return EngineInvocationResult(
             ok=False,
             output=f"Doubao Code CLI 失败（{detail}）",
             reason=reason,
             engine="doubao_code",
             model=selected_model,
+            usage=partial_usage,
             duration_ms=duration_ms,
         )
 
@@ -455,12 +476,14 @@ def invoke_qoder(
     if not ok:
         detail = stderr or stdout or f"退出码 {code}"
         reason = "auth_or_quota" if looks_like_auth_or_quota_error(stdout, stderr) else f"exit_{code}"
+        partial_usage = _parse_partial_usage(stdout, "qoder", selected_model, cfg)
         return EngineInvocationResult(
             ok=False,
             output=f"Qoder CLI 失败（{detail}）",
             reason=reason,
             engine="qoder",
             model=selected_model,
+            usage=partial_usage,
             duration_ms=duration_ms,
         )
 
@@ -524,12 +547,14 @@ def invoke_workbuddy(
     if not ok:
         detail = stderr or stdout or f"退出码 {code}"
         reason = "auth_or_quota" if looks_like_auth_or_quota_error(stdout, stderr) else f"exit_{code}"
+        partial_usage = _parse_partial_usage(stdout, "workbuddy", selected_model, cfg)
         return EngineInvocationResult(
             ok=False,
             output=f"WorkBuddy CLI 失败（{detail}）",
             reason=reason,
             engine="workbuddy",
             model=selected_model,
+            usage=partial_usage,
             duration_ms=duration_ms,
         )
 
@@ -613,12 +638,14 @@ def invoke_custom_engine(
     if not ok:
         detail = stderr or stdout or f"退出码 {code}"
         reason = "auth_or_quota" if looks_like_auth_or_quota_error(stdout, stderr) else f"exit_{code}"
+        partial_usage = _parse_partial_usage(stdout, name, selected_model, cfg)
         return EngineInvocationResult(
             ok=False,
             output=f"自定义引擎 `{name}` 失败（{detail}）",
             reason=reason,
             engine=name,
             model=selected_model,
+            usage=partial_usage,
             duration_ms=duration_ms,
         )
 
@@ -835,6 +862,10 @@ class RelayResult:
     usage: UsageMetrics = field(default_factory=UsageMetrics)
     changed_files: list[str] = field(default_factory=list)
     fallback_trace: list[str] = field(default_factory=list)
+    deducted_credits: float = 0.0
+    deduct_source: str = "none"
+    event_id: str = ""
+    attempts: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _engine_display_name(engine_key: str, cfg: BridgeConfig) -> str:
@@ -849,16 +880,45 @@ def _engine_display_name(engine_key: str, cfg: BridgeConfig) -> str:
     return f"Custom CLI ({engine_key})"
 
 
-def _deduct_ledger_for_result(ledger: QuotaLedger, engine: str, res: EngineInvocationResult) -> None:
-    """Deduct spent credits from the quota ledger using reported or estimated figures."""
-    if not res.ok:
-        if res.reason == "auth_or_quota":
-            ledger.mark_exhausted(engine)
-        return
-    if res.usage.reported_credits is not None and res.usage.reported_credits > 0:
-        ledger.deduct(engine, res.usage.reported_credits, source="reported")
-    elif res.usage.estimated_credits is not None and res.usage.estimated_credits > 0:
-        ledger.deduct(engine, res.usage.estimated_credits, source="estimated")
+def _deduct_ledger_for_result(
+    ledger: QuotaLedger,
+    engine: str,
+    res: EngineInvocationResult,
+    event_id: str = "",
+    session_id: str = "",
+) -> tuple[float, str]:
+    """Deduct spent credits from the quota ledger for succeeded, failed, or timed-out calls."""
+    if not res.ok and res.reason == "auth_or_quota":
+        ledger.mark_exhausted(engine)
+        return 0.0, "none"
+
+    learned = ledger.get_learned_rates(engine)
+    amount, source = compute_deduction_amount(
+        usage=res.usage,
+        engine=engine,
+        model=res.model,
+        duration_ms=res.duration_ms,
+        ok=res.ok,
+        reason=res.reason,
+        learned_rates=learned,
+    )
+    if amount <= 0:
+        return 0.0, "none"
+
+    usage_sample = {
+        "duration_ms": res.duration_ms,
+        "total_tokens": res.usage.total_tokens,
+        "tool_calls_count": res.usage.tool_calls_count,
+    }
+    ledger.deduct(
+        engine,
+        amount,
+        source=source,
+        event_id=event_id,
+        session_id=session_id,
+        usage_sample=usage_sample,
+    )
+    return amount, source
 
 
 def select_smart_relay_chain(
@@ -943,6 +1003,7 @@ def run_relay_execution(
     """Execute tasks across a smart quota-aware relay chain with dirty-workspace protection."""
     relay_started = time.monotonic()
     ledger = QuotaLedger(cfg.quota_path)
+    ledger.reconcile_from_stats(cfg.stats_path)
     chain, routing_reason = select_smart_relay_chain(
         cfg,
         ledger,
@@ -951,12 +1012,15 @@ def run_relay_execution(
         preferred_engine=preferred_engine,
     )
     fallback_notes: list[str] = []
+    attempts: list[dict[str, Any]] = []
+    sid = current_session_id()
     routing_banner = f"[智能路由: {routing_reason} | 顺位: {' -> '.join(chain)}]" if routing_reason else ""
 
     for idx, engine_key in enumerate(chain):
         tier_label = f"Tier {idx + 1}"
         display_name = _engine_display_name(engine_key, cfg)
         is_first = idx == 0
+        attempt_event_id = uuid.uuid4().hex[:16]
 
         if engine_key == "gemini_api":
             res = invoke_gemini_fallback(
@@ -966,7 +1030,9 @@ def run_relay_execution(
                 context_files=context_files,
                 handoff_path=handoff_path,
             )
-            _deduct_ledger_for_result(ledger, engine_key, res)
+            deducted, deduct_source = _deduct_ledger_for_result(
+                ledger, engine_key, res, event_id=attempt_event_id, session_id=sid
+            )
             if res.ok:
                 trace = "\n".join(f"- {n}" for n in fallback_notes)
                 receipt = format_receipt_banner(
@@ -1007,7 +1073,27 @@ def run_relay_execution(
                     usage=res.usage,
                     changed_files=[],
                     fallback_trace=list(fallback_notes),
+                    deducted_credits=deducted,
+                    deduct_source=deduct_source,
+                    event_id=attempt_event_id,
+                    attempts=attempts,
                 )
+            attempts.append(
+                {
+                    "event_id": attempt_event_id,
+                    "engine": engine_key,
+                    "tier": tier_label,
+                    "ok": False,
+                    "duration_ms": res.duration_ms,
+                    "reason": res.reason,
+                    "model": res.model,
+                    "usage": res.usage,
+                    "changed_files": [],
+                    "deducted_credits": deducted,
+                    "deduct_source": deduct_source,
+                    "fallback_count": idx,
+                }
+            )
             fallback_notes.append(f"{tier_label} ({display_name}) 失败原因: {res.output}")
             continue
 
@@ -1030,7 +1116,9 @@ def run_relay_execution(
                 engine=engine_key,
             )
 
-        _deduct_ledger_for_result(ledger, engine_key, res)
+        deducted, deduct_source = _deduct_ledger_for_result(
+            ledger, engine_key, res, event_id=attempt_event_id, session_id=sid
+        )
         git_after = get_git_status_snapshot(workspace)
         git_diff = diff_git_snapshots(git_before, git_after)
 
@@ -1075,6 +1163,10 @@ def run_relay_execution(
                 usage=res.usage,
                 changed_files=git_diff,
                 fallback_trace=list(fallback_notes),
+                deducted_credits=deducted,
+                deduct_source=deduct_source,
+                event_id=attempt_event_id,
+                attempts=attempts,
             )
 
         fallback_notes.append(f"{tier_label} ({display_name}) 降级原因: {res.output}")
@@ -1098,9 +1190,31 @@ def run_relay_execution(
                 output_chars=0,
                 model=res.model,
                 duration_ms=int((time.monotonic() - relay_started) * 1000),
+                usage=res.usage,
                 changed_files=git_diff,
                 fallback_trace=list(fallback_notes),
+                deducted_credits=deducted,
+                deduct_source=deduct_source,
+                event_id=attempt_event_id,
+                attempts=attempts,
             )
+
+        attempts.append(
+            {
+                "event_id": attempt_event_id,
+                "engine": engine_key,
+                "tier": tier_label,
+                "ok": False,
+                "duration_ms": res.duration_ms,
+                "reason": res.reason,
+                "model": res.model,
+                "usage": res.usage,
+                "changed_files": git_diff,
+                "deducted_credits": deducted,
+                "deduct_source": deduct_source,
+                "fallback_count": idx,
+            }
+        )
 
     full_trace = "\n".join(f"- {n}" for n in fallback_notes)
     return RelayResult(
@@ -1113,4 +1227,5 @@ def run_relay_execution(
         output_chars=0,
         duration_ms=int((time.monotonic() - relay_started) * 1000),
         fallback_trace=list(fallback_notes),
+        attempts=attempts,
     )

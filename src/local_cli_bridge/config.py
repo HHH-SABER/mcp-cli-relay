@@ -6,7 +6,9 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import tempfile
 from typing import Any
 
 from .quota import default_quota_path
@@ -56,6 +58,11 @@ _PLACEHOLDER_MARKERS = (
 def default_stats_path() -> Path:
     """Return the default JSONL statistics path in the user's home directory."""
     return Path.home() / ".local-cli-bridge" / "stats.jsonl"
+
+
+def default_config_path() -> Path:
+    """Return the default global user bridge.config.json path."""
+    return Path.home() / ".local-cli-bridge" / "bridge.config.json"
 
 
 def _parse_bool(value: Any, default: bool) -> bool:
@@ -400,3 +407,300 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
         custom_engines=custom_engines,
         config_source=config_source,
     )
+
+
+_EDITABLE_STR_CONFIG_KEYS = frozenset(
+    {
+        "scan_engine",
+        "doubao_model",
+        "doubao_scan_effort",
+        "doubao_code_model",
+        "doubao_code_effort",
+        "workbuddy_model",
+        "workbuddy_permission_mode",
+        "qoder_model",
+        "gemini_fallback_model",
+    }
+)
+
+
+def _write_json_atomic(config_file: Path, payload: dict[str, Any]) -> None:
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{config_file.name}.", suffix=".tmp", dir=str(config_file.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        os.replace(tmp_path, config_file)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _read_json_dict(config_file: Path) -> dict[str, Any]:
+    if not config_file.is_file():
+        return {}
+    try:
+        loaded = json.loads(config_file.read_text(encoding="utf-8"))
+        return dict(loaded) if isinstance(loaded, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_user_config_updates(
+    updates: dict[str, Any],
+    target_path: Path | None = None,
+) -> dict[str, Any]:
+    """Persist editable routing and model preferences atomically into user bridge.config.json."""
+    config_file = target_path or default_config_path()
+    existing = _read_json_dict(config_file)
+
+    if isinstance(updates, dict):
+        for key in _EDITABLE_STR_CONFIG_KEYS:
+            if key in updates and isinstance(updates[key], str):
+                cleaned = updates[key].strip()
+                if cleaned:
+                    existing[key] = cleaned
+
+        if "relay_chain" in updates and isinstance(updates["relay_chain"], (list, tuple)):
+            cleaned_chain = [str(item).strip() for item in updates["relay_chain"] if str(item).strip()]
+            if cleaned_chain:
+                existing["relay_chain"] = cleaned_chain
+
+    _write_json_atomic(config_file, existing)
+    return {"config_path": str(config_file), "saved": existing}
+
+
+BUILTIN_CLI_SPECS: dict[str, dict[str, Any]] = {
+    "doubao_code": {
+        "label": "豆包编码 Doubao Code",
+        "executables": ["doubao"],
+        "args": ["-C", "{workspace}", "-p", "-", "--permission-mode", "always_allow"],
+        "timeout_sec": CODING_CLI_TIMEOUT_SEC,
+        "model_attr": "doubao_code_model",
+    },
+    "workbuddy": {
+        "label": "WorkBuddy (CodeBuddy)",
+        "executables": ["codebuddy", "cbc"],
+        "args": ["-p", "-y"],
+        "timeout_sec": CODING_CLI_TIMEOUT_SEC,
+        "model_attr": "workbuddy_model",
+    },
+    "qoder": {
+        "label": "Qoder CLI",
+        "executables": ["qoderclicn", "qodercn", "qodercli", "qoder"],
+        "args": ["-p", "-w", "{workspace}"],
+        "timeout_sec": CODING_CLI_TIMEOUT_SEC,
+        "model_attr": "qoder_model",
+    },
+}
+
+KNOWN_CLI_PRESETS: dict[str, dict[str, Any]] = {
+    "claude_code": {
+        "label": "Claude Code",
+        "executables": ["claude"],
+        "args": ["-p", "--model", "{model}"],
+        "timeout_sec": 600,
+        "model": "",
+    },
+    "codex": {
+        "label": "OpenAI Codex CLI",
+        "executables": ["codex"],
+        "args": ["exec", "-C", "{workspace}", "-m", "{model}", "-"],
+        "timeout_sec": 600,
+        "model": "",
+    },
+    "gemini_cli": {
+        "label": "Gemini CLI",
+        "executables": ["gemini"],
+        "args": ["-p", "-", "-m", "{model}"],
+        "timeout_sec": 300,
+        "model": "",
+    },
+    "opencode": {
+        "label": "OpenCode CLI",
+        "executables": ["opencode"],
+        "args": ["run", "-m", "{model}"],
+        "timeout_sec": 600,
+        "model": "",
+    },
+    "aider": {
+        "label": "Aider",
+        "executables": ["aider"],
+        "args": ["--yes-always", "--message-file", "-"],
+        "timeout_sec": 600,
+        "model": "",
+    },
+    "kimi": {
+        "label": "Kimi CLI",
+        "executables": ["kimi"],
+        "args": ["-p", "-"],
+        "timeout_sec": 600,
+        "model": "",
+    },
+}
+
+_RESERVED_ENGINE_IDS = frozenset({"doubao", "doubao_code", "workbuddy", "qoder", "gemini_api"})
+_ENGINE_ID_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$")
+
+
+def discover_installed_clis(cfg: BridgeConfig) -> list[dict[str, Any]]:
+    """Discover built-in, preset, and user-configured coding CLIs on the host machine."""
+    results: list[dict[str, Any]] = []
+    relay_set = set(cfg.relay_chain)
+
+    for eng_id, spec in BUILTIN_CLI_SPECS.items():
+        path = resolve_cli(list(spec["executables"]))
+        results.append(
+            {
+                "id": eng_id,
+                "label": spec["label"],
+                "kind": "builtin",
+                "executables": list(spec["executables"]),
+                "args": list(spec["args"]),
+                "model": str(getattr(cfg, spec["model_attr"], "")),
+                "timeout_sec": int(spec["timeout_sec"]),
+                "available": bool(path),
+                "path": path,
+                "in_relay_chain": eng_id in relay_set,
+                "is_scan_engine": cfg.scan_engine == eng_id or (eng_id == "doubao_code" and cfg.scan_engine == "doubao"),
+                "configured": True,
+            }
+        )
+
+    for eng_id, spec in cfg.custom_engines.items():
+        path = resolve_cli(list(spec.executables))
+        preset_meta = KNOWN_CLI_PRESETS.get(eng_id)
+        results.append(
+            {
+                "id": eng_id,
+                "label": str(preset_meta["label"]) if preset_meta else eng_id,
+                "kind": "custom",
+                "executables": list(spec.executables),
+                "args": list(spec.args),
+                "model": spec.model,
+                "timeout_sec": spec.timeout_sec,
+                "available": bool(path),
+                "path": path,
+                "in_relay_chain": eng_id in relay_set,
+                "is_scan_engine": cfg.scan_engine == eng_id,
+                "configured": True,
+            }
+        )
+
+    for eng_id, preset in KNOWN_CLI_PRESETS.items():
+        if eng_id in cfg.custom_engines:
+            continue
+        path = resolve_cli(list(preset["executables"]))
+        results.append(
+            {
+                "id": eng_id,
+                "label": preset["label"],
+                "kind": "preset",
+                "executables": list(preset["executables"]),
+                "args": list(preset["args"]),
+                "model": preset["model"],
+                "timeout_sec": int(preset["timeout_sec"]),
+                "available": bool(path),
+                "path": path,
+                "in_relay_chain": eng_id in relay_set,
+                "is_scan_engine": cfg.scan_engine == eng_id,
+                "configured": False,
+            }
+        )
+
+    return results
+
+
+def upsert_custom_engine(
+    name: str,
+    executables: list[str],
+    args: list[str] | None = None,
+    model: str = "",
+    timeout_sec: int = CODING_CLI_TIMEOUT_SEC,
+    add_to_relay: bool = True,
+    target_path: Path | None = None,
+) -> dict[str, Any]:
+    """Create or update a custom CLI engine in user bridge.config.json."""
+    cleaned_name = (name or "").strip()
+    if not _ENGINE_ID_PATTERN.match(cleaned_name):
+        raise ValueError("引擎 ID 仅支持 1~32 位字母、数字、下划线或短横线，且需以字母或数字开头")
+    if cleaned_name in _RESERVED_ENGINE_IDS:
+        raise ValueError(f"`{cleaned_name}` 为内置保留引擎名称，请使用其他自定义 ID")
+
+    cleaned_exes = [str(item).strip() for item in (executables or []) if str(item).strip()]
+    if not cleaned_exes:
+        raise ValueError("至少需要提供一个可执行命令名称或路径")
+
+    cleaned_args = [str(item) for item in (args or []) if str(item).strip()]
+    safe_timeout = _parse_int(timeout_sec, CODING_CLI_TIMEOUT_SEC)
+
+    config_file = target_path or default_config_path()
+    existing = _read_json_dict(config_file)
+
+    custom_map = existing.get("custom_engines")
+    if not isinstance(custom_map, dict):
+        custom_map = {}
+    else:
+        custom_map = dict(custom_map)
+
+    custom_map[cleaned_name] = {
+        "executables": cleaned_exes,
+        "args": cleaned_args,
+        "timeout_sec": safe_timeout,
+        "model": (model or "").strip(),
+    }
+    existing["custom_engines"] = custom_map
+
+    if add_to_relay:
+        raw_chain = existing.get("relay_chain")
+        if isinstance(raw_chain, list) and raw_chain:
+            chain = [str(x).strip() for x in raw_chain if str(x).strip()]
+        else:
+            chain = list(DEFAULT_RELAY_CHAIN)
+        if cleaned_name not in chain:
+            if "gemini_api" in chain:
+                chain.insert(chain.index("gemini_api"), cleaned_name)
+            else:
+                chain.append(cleaned_name)
+        existing["relay_chain"] = chain
+
+    _write_json_atomic(config_file, existing)
+    return {"config_path": str(config_file), "engine": cleaned_name, "saved": existing}
+
+
+def delete_custom_engine(
+    name: str,
+    target_path: Path | None = None,
+) -> dict[str, Any]:
+    """Remove a custom CLI engine and clean it from relay_chain / scan_engine."""
+    cleaned_name = (name or "").strip()
+    if not cleaned_name:
+        raise ValueError("引擎名称不能为空")
+
+    config_file = target_path or default_config_path()
+    existing = _read_json_dict(config_file)
+
+    custom_map = existing.get("custom_engines")
+    if isinstance(custom_map, dict) and cleaned_name in custom_map:
+        updated_map = dict(custom_map)
+        del updated_map[cleaned_name]
+        existing["custom_engines"] = updated_map
+
+    raw_chain = existing.get("relay_chain")
+    if isinstance(raw_chain, list):
+        filtered = [str(x).strip() for x in raw_chain if str(x).strip() and str(x).strip() != cleaned_name]
+        if filtered:
+            existing["relay_chain"] = filtered
+
+    if str(existing.get("scan_engine", "")).strip() == cleaned_name:
+        existing["scan_engine"] = DEFAULT_SCAN_ENGINE
+
+    _write_json_atomic(config_file, existing)
+    return {"config_path": str(config_file), "removed": cleaned_name, "saved": existing}

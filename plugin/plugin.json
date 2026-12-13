@@ -1,0 +1,21 @@
+{
+  "name": "mcp-cli-relay",
+  "displayName": "多模型 CLI 桥接编排 (mcp-cli-relay)",
+  "version": "0.6.0",
+  "description": "跨平台多模型 CLI 桥接与省额度编排插件：串联豆包、WorkBuddy、Qoder 或任意自定义编码 CLI，内置原生交互式额度与战报控制台、跨会话自动记账和智能接力降级。",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "HHH-SABER",
+    "url": "https://github.com/HHH-SABER"
+  },
+  "homepage": "https://github.com/HHH-SABER/mcp-cli-relay",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HHH-SABER/mcp-cli-relay"
+  },
+  "suggestedPrompts": [
+    "打开多模型控制台查看各引擎余额与跨会话消耗战报",
+    "帮我用豆包先扫一遍当前项目结构，生成 HANDOFF.md 摸底报告",
+    "检查本地各编码 CLI 的健康状态与当前智能接力链顺位"
+  ]
+}

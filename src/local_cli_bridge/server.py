@@ -2,17 +2,31 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
+import os
+from pathlib import Path
 import time
+from typing import Any
+import uuid
 
 try:
     from mcp.server.mcpserver import MCPServer
 except ImportError:
     from mcp.server.fastmcp import FastMCP as MCPServer
+import mcp.types as mcp_types
 
-from .config import load_config
+from . import __version__
+from .config import (
+    default_config_path,
+    delete_custom_engine,
+    discover_installed_clis,
+    load_config,
+    save_user_config_updates,
+    upsert_custom_engine,
+)
 from .engines import (
-    EngineInvocationResult,
+    _deduct_ledger_for_result,
     invoke_doubao_code,
     invoke_scan_engine,
     invoke_workbuddy,
@@ -21,24 +35,169 @@ from .engines import (
     validate_workspace,
 )
 from .handoff import update_handoff_section
-from .quota import QuotaLedger
+from .quota import QuotaLedger, _parse_iso_ts
 from .runner import diff_git_snapshots, get_git_status_snapshot
-from .stats import StatsRecorder
-from .telemetry import format_receipt_banner
+from .stats import StatsRecorder, current_session_id
+from .telemetry import UsageMetrics, format_receipt_banner
 
 mcp = MCPServer("local-cli-bridge")
 
+APP_URI = "ui://mcp-cli-relay/dashboard.html"
+_INLINE_UI_META: dict[str, Any] = {"ui": {"resourceUri": APP_URI}}
+_PANE_UI_META: dict[str, Any] = {
+    "ui": {"resourceUri": APP_URI},
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "多模型控制台", "hideFloatingComposer": True},
+            {"type": "global", "title": "多模型控制台"},
+        ]
+    },
+}
+_APP_ONLY_META: dict[str, Any] = {"ui": {"visibility": ["app"]}}
 
-def _apply_ledger_update(ledger: QuotaLedger, engine: str, res: EngineInvocationResult) -> None:
-    """Update local quota ledger after a direct tool invocation."""
-    if not res.ok:
-        if res.reason == "auth_or_quota":
-            ledger.mark_exhausted(engine)
-        return
-    if res.usage.reported_credits is not None and res.usage.reported_credits > 0:
-        ledger.deduct(engine, res.usage.reported_credits, source="reported")
-    elif res.usage.estimated_credits is not None and res.usage.estimated_credits > 0:
-        ledger.deduct(engine, res.usage.estimated_credits, source="estimated")
+
+def _load_dashboard_html() -> str:
+    """Load bundled single-file MCP App HTML, honoring BRIDGE_APP_HTML override."""
+    override = os.environ.get("BRIDGE_APP_HTML", "").strip()
+    if override:
+        override_path = Path(override).expanduser()
+        if override_path.is_file():
+            return override_path.read_text(encoding="utf-8", errors="replace")
+
+    bundled = Path(__file__).resolve().parent / "ui" / "dashboard.html"
+    if bundled.is_file():
+        return bundled.read_text(encoding="utf-8", errors="replace")
+
+    return (
+        "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'/>"
+        "<title>多模型控制台</title></head><body>"
+        "<p style='font-family:sans-serif;padding:16px;'>"
+        "多模型控制台前端资源尚未构建，请运行 ui-src 构建脚本生成 dashboard.html。</p>"
+        "</body></html>"
+    )
+
+
+def _app_result(
+    text: str,
+    structured: dict[str, Any],
+    is_error: bool = False,
+) -> mcp_types.CallToolResult:
+    """Build a CallToolResult carrying both model-readable text and structured UI data."""
+    return mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text=text)],
+        structured_content=structured,
+        is_error=is_error,
+    )
+
+
+def _build_dashboard_state(
+    workspace_dir: str = "",
+    limit: int = 100,
+    since_calibration: bool = True,
+    since_minutes: int = 0,
+) -> dict[str, Any]:
+    """Assemble full reconciled state for the MCP App dashboard."""
+    cfg = load_config()
+    ledger = QuotaLedger(cfg.quota_path)
+    recorder = StatsRecorder(cfg.stats_path)
+    reconcile_info = ledger.reconcile_from_stats(cfg.stats_path)
+    quota_snapshot = ledger.snapshot()
+
+    since_ts: datetime | None = None
+    if since_calibration:
+        cal_dates = [
+            dt
+            for info in quota_snapshot["pools"].values()
+            if isinstance(info, dict)
+            for dt in (_parse_iso_ts(info.get("calibrated_at")),)
+            if dt is not None
+        ]
+        if cal_dates:
+            since_ts = min(cal_dates)
+
+    records = recorder._load_filtered_records(
+        limit=limit,
+        workspace=workspace_dir,
+        since_minutes=since_minutes,
+        since_ts=since_ts,
+    )
+    stats_summary = recorder.summarize(
+        limit=limit,
+        workspace=workspace_dir,
+        since_minutes=since_minutes,
+        since_ts=since_ts,
+    )
+    cross_session = recorder.summarize_since_calibration(quota_snapshot["pools"])
+
+    return {
+        "version": __version__,
+        "reconcile_info": reconcile_info,
+        "quota": quota_snapshot,
+        "cross_session": cross_session,
+        "stats": stats_summary,
+        "records": list(reversed(records)),
+        "discovered_clis": discover_installed_clis(cfg),
+        "config": {
+            "config_source": cfg.config_source,
+            "user_config_path": str(default_config_path()),
+            "scan_engine": cfg.scan_engine,
+            "relay_chain": list(cfg.relay_chain),
+            "doubao_model": cfg.doubao_model,
+            "doubao_scan_effort": cfg.doubao_scan_effort,
+            "doubao_code_model": cfg.doubao_code_model,
+            "doubao_code_effort": cfg.doubao_code_effort,
+            "workbuddy_model": cfg.workbuddy_model,
+            "workbuddy_permission_mode": cfg.workbuddy_permission_mode,
+            "qoder_model": cfg.qoder_model,
+            "gemini_fallback_model": cfg.gemini_fallback_model,
+            "custom_engines": sorted(cfg.custom_engines.keys()),
+            "custom_engines_detail": {
+                k: {
+                    "executables": list(v.executables),
+                    "args": list(v.args),
+                    "timeout_sec": v.timeout_sec,
+                    "model": v.model,
+                }
+                for k, v in cfg.custom_engines.items()
+            },
+        },
+    }
+
+
+@mcp.resource(
+    APP_URI,
+    name="Multi-Model Relay Dashboard",
+    mime_type="text/html;profile=mcp-app",
+    meta={"ui": {"prefersBorder": False}},
+)
+def relay_dashboard_html() -> str:
+    """Serve the bundled single-file MCP App UI."""
+    return _load_dashboard_html()
+
+
+def _format_cross_session_summary(cross_data: dict[str, object]) -> str:
+    """Render a concise one-line cross-session aggregation banner since calibration."""
+    total_calls = int(cross_data.get("total_calls", 0) or 0)
+    sessions_count = int(cross_data.get("sessions_count", 0) or 0)
+    total_deducted = float(cross_data.get("total_deducted_credits", 0.0) or 0.0)
+    pools = cross_data.get("pools")
+    if not isinstance(pools, dict) or (total_calls == 0 and total_deducted == 0):
+        return ""
+    parts: list[str] = []
+    for pool_name, info in pools.items():
+        if not isinstance(info, dict):
+            continue
+        calls = int(info.get("calls", 0) or 0)
+        deducted = float(info.get("deducted_credits", 0.0) or 0.0)
+        if calls > 0 or deducted > 0:
+            failed = int(info.get("failed_calls", 0) or 0)
+            fail_note = f" / 含失败 {failed} 次" if failed > 0 else ""
+            parts.append(f"`{pool_name}` {calls}次({deducted:g}{fail_note})")
+    detail = "（" + "、".join(parts) + "）" if parts else ""
+    return (
+        f"**跨会话累计（自上次校准以来）**：覆盖 {sessions_count} 个会话、"
+        f"共 {total_calls} 次调用、累计记扣 **{total_deducted:g}**{detail}"
+    )
 
 
 @mcp.tool()
@@ -68,7 +227,11 @@ def scan_with_doubao(
     res = invoke_scan_engine(workspace, task, model, cfg)
     duration_ms = res.duration_ms or int((time.monotonic() - started) * 1000)
 
-    _apply_ledger_update(ledger, res.engine, res)
+    event_id = uuid.uuid4().hex[:16]
+    sid = current_session_id()
+    deducted, deduct_source = _deduct_ledger_for_result(
+        ledger, res.engine, res, event_id=event_id, session_id=sid
+    )
     recorder.record(
         tool="scan_with_doubao",
         engine=res.engine,
@@ -83,6 +246,10 @@ def scan_with_doubao(
         task_summary=task,
         changed_files=res.changed_files,
         usage=res.usage,
+        event_id=event_id,
+        session_id=sid,
+        deducted_credits=deducted,
+        deduct_source=deduct_source,
     )
 
     engine_tag = f" | 引擎: {res.engine}" if res.engine != "doubao" else ""
@@ -147,7 +314,11 @@ def execute_with_doubao(
     changed_files = diff_git_snapshots(git_before, git_after)
     duration_ms = res.duration_ms or int((time.monotonic() - started) * 1000)
 
-    _apply_ledger_update(ledger, "doubao_code", res)
+    event_id = uuid.uuid4().hex[:16]
+    sid = current_session_id()
+    deducted, deduct_source = _deduct_ledger_for_result(
+        ledger, "doubao_code", res, event_id=event_id, session_id=sid
+    )
     recorder.record(
         tool="execute_with_doubao",
         engine="doubao_code",
@@ -162,6 +333,10 @@ def execute_with_doubao(
         task_summary=task,
         changed_files=changed_files,
         usage=res.usage,
+        event_id=event_id,
+        session_id=sid,
+        deducted_credits=deducted,
+        deduct_source=deduct_source,
     )
 
     if not res.ok:
@@ -212,7 +387,11 @@ def execute_with_workbuddy(
     changed_files = diff_git_snapshots(git_before, git_after)
     duration_ms = res.duration_ms or int((time.monotonic() - started) * 1000)
 
-    _apply_ledger_update(ledger, "workbuddy", res)
+    event_id = uuid.uuid4().hex[:16]
+    sid = current_session_id()
+    deducted, deduct_source = _deduct_ledger_for_result(
+        ledger, "workbuddy", res, event_id=event_id, session_id=sid
+    )
     recorder.record(
         tool="execute_with_workbuddy",
         engine="workbuddy",
@@ -227,6 +406,10 @@ def execute_with_workbuddy(
         task_summary=task,
         changed_files=changed_files,
         usage=res.usage,
+        event_id=event_id,
+        session_id=sid,
+        deducted_credits=deducted,
+        deduct_source=deduct_source,
     )
 
     if not res.ok:
@@ -288,6 +471,29 @@ def execute_with_qoder(
         preferred_engine=preferred_engine,
     )
     duration_ms = relay.duration_ms or int((time.monotonic() - started) * 1000)
+    sid = current_session_id()
+
+    for attempt in relay.attempts:
+        recorder.record(
+            tool="execute_with_qoder",
+            engine=str(attempt.get("engine", "")),
+            tier=str(attempt.get("tier", "")),
+            ok=bool(attempt.get("ok")),
+            duration_ms=int(attempt.get("duration_ms", 0) or 0),
+            fallback_count=int(attempt.get("fallback_count", 0) or 0),
+            reason=str(attempt.get("reason", "")),
+            output_chars=0,
+            workspace=str(workspace),
+            model=str(attempt.get("model", "")),
+            task_summary=task,
+            changed_files=attempt.get("changed_files") or [],
+            usage=attempt.get("usage"),
+            event_id=str(attempt.get("event_id", "")),
+            session_id=sid,
+            deducted_credits=float(attempt.get("deducted_credits", 0.0) or 0.0),
+            deduct_source=str(attempt.get("deduct_source", "none")),
+            is_relay_attempt=True,
+        )
 
     recorder.record(
         tool="execute_with_qoder",
@@ -304,11 +510,31 @@ def execute_with_qoder(
         changed_files=relay.changed_files,
         usage=relay.usage,
         fallback_trace=relay.fallback_trace,
+        event_id=relay.event_id,
+        session_id=sid,
+        deducted_credits=relay.deducted_credits,
+        deduct_source=relay.deduct_source,
     )
     return relay.message
 
 
-@mcp.tool()
+@mcp.tool(
+    name="open_relay_dashboard",
+    title="多模型控制台",
+    meta=_PANE_UI_META,
+)
+def open_relay_dashboard(tab: str = "overview", workspace_dir: str = "") -> mcp_types.CallToolResult:
+    """打开原生交互式多模型控制台，查看与校准各引擎余量、跨会话战报、路由顺序和 CLI 健康状态。"""
+    state = _build_dashboard_state(workspace_dir=workspace_dir)
+    state["initial_tab"] = (tab or "overview").strip() or "overview"
+    quota_md = QuotaLedger(load_config().quota_path).format_markdown_summary()
+    cross_md = _format_cross_session_summary(state["cross_session"])
+    summary_parts = [p for p in (cross_md, quota_md) if p]
+    text = "\n\n".join(summary_parts) if summary_parts else "已打开多模型控制台。"
+    return _app_result(text, state)
+
+
+@mcp.tool(meta=_INLINE_UI_META)
 def manage_quota_budget(
     action: str = "status",
     engine: str = "",
@@ -316,14 +542,27 @@ def manage_quota_budget(
     low_threshold: float | None = None,
     critical_threshold: float | None = None,
     note: str = "",
+    amount: float | None = None,
 ) -> str:
-    """查询或校准各 CLI 账户池的剩余积分与警戒阈值（`action='status'` 或 `'set'`）。"""
+    """查询、校准、补记或跨会话对账各 CLI 账户池积分（`status` / `set` / `deduct` / `reconcile`）。"""
     cfg = load_config()
     ledger = QuotaLedger(cfg.quota_path)
+    recorder = StatsRecorder(cfg.stats_path)
     act = action.strip().lower()
 
     if act == "status":
-        return json.dumps(ledger.snapshot(), ensure_ascii=False, indent=2)
+        reconcile_info = ledger.reconcile_from_stats(cfg.stats_path)
+        snap = ledger.snapshot()
+        snap["reconcile_info"] = reconcile_info
+        return json.dumps(snap, ensure_ascii=False, indent=2)
+
+    if act == "reconcile":
+        reconcile_info = ledger.reconcile_from_stats(cfg.stats_path)
+        return json.dumps(
+            {"ok": True, "reconciled": reconcile_info, "snapshot": ledger.snapshot()},
+            ensure_ascii=False,
+            indent=2,
+        )
 
     if act == "set":
         if not engine.strip() or remaining is None:
@@ -341,37 +580,294 @@ def manage_quota_budget(
         )
         return json.dumps({"ok": True, "updated": updated}, ensure_ascii=False, indent=2)
 
+    if act == "deduct":
+        deduct_val = amount if amount is not None else remaining
+        if not engine.strip() or deduct_val is None or float(deduct_val) <= 0:
+            return json.dumps(
+                {"ok": False, "error": "action='deduct' 时必须提供 engine 与大于 0 的 amount"},
+                ensure_ascii=False,
+                indent=2,
+            )
+        val = round(float(deduct_val), 4)
+        event_id = uuid.uuid4().hex[:16]
+        sid = current_session_id()
+        updated = ledger.deduct(
+            engine=engine,
+            amount=val,
+            source="manual",
+            event_id=event_id,
+            session_id=sid,
+        )
+        if updated is None:
+            return json.dumps(
+                {"ok": False, "error": f"账户池 `{engine}` 尚未初始化，请先用 action='set' 校准余额"},
+                ensure_ascii=False,
+                indent=2,
+            )
+        recorder.record(
+            tool="manage_quota_budget",
+            engine=engine.strip(),
+            tier="external_session",
+            ok=True,
+            duration_ms=0,
+            reason="manual_deduct",
+            task_summary=note.strip() or "外部会话手工补记",
+            usage=UsageMetrics(reported_credits=val, usage_source="manual"),
+            event_id=event_id,
+            session_id=sid,
+            deducted_credits=val,
+            deduct_source="manual",
+        )
+        return json.dumps(
+            {"ok": True, "event_id": event_id, "updated": updated},
+            ensure_ascii=False,
+            indent=2,
+        )
+
     return json.dumps(
-        {"ok": False, "error": f"不支持的 action: {action}，请使用 'status' 或 'set'"},
+        {"ok": False, "error": f"不支持的 action: {action}，请使用 'status'、'set'、'deduct' 或 'reconcile'"},
         ensure_ascii=False,
         indent=2,
     )
 
 
-@mcp.tool()
+@mcp.tool(meta=_INLINE_UI_META)
 def get_bridge_stats(
     limit: int = 100,
     workspace_dir: str = "",
     since_minutes: int = 0,
     format: str = "json",
+    since_calibration: bool = False,
 ) -> str:
-    """汇总近期桥接调用统计；`format='markdown'` 时输出协作分工与消耗战报及剩余额度。"""
+    """汇总跨会话桥接调用统计；`format='markdown'` 时输出协作分工、跨会话累计与剩余额度战报。"""
     cfg = load_config()
     recorder = StatsRecorder(cfg.stats_path)
+    ledger = QuotaLedger(cfg.quota_path)
+    ledger.reconcile_from_stats(cfg.stats_path)
+    snap = ledger.snapshot()
+
+    since_ts: datetime | None = None
+    if since_calibration:
+        cal_dates = [
+            dt
+            for info in snap["pools"].values()
+            if isinstance(info, dict)
+            for dt in (_parse_iso_ts(info.get("calibrated_at")),)
+            if dt is not None
+        ]
+        if cal_dates:
+            since_ts = min(cal_dates)
+
+    cross_data = recorder.summarize_since_calibration(snap["pools"])
+
     if format.strip().lower() == "markdown":
-        quota_summary = QuotaLedger(cfg.quota_path).format_markdown_summary()
+        quota_summary = ledger.format_markdown_summary()
+        cross_summary = _format_cross_session_summary(cross_data)
         return recorder.render_markdown_report(
             limit=limit,
             workspace=workspace_dir,
             since_minutes=since_minutes,
+            since_ts=since_ts,
             quota_summary=quota_summary,
+            cross_session_summary=cross_summary,
         )
     summary = recorder.summarize(
         limit=limit,
         workspace=workspace_dir,
         since_minutes=since_minutes,
+        since_ts=since_ts,
     )
+    summary["cross_session_since_calibration"] = cross_data
+    summary["quota_snapshot"] = snap
     return json.dumps(summary, ensure_ascii=False, indent=2)
+
+
+@mcp.tool(meta=_APP_ONLY_META)
+def app_get_dashboard_state(
+    workspace_dir: str = "",
+    limit: int = 100,
+    since_calibration: bool = True,
+    since_minutes: int = 0,
+) -> mcp_types.CallToolResult:
+    """App-only tool: fetch full reconciled dashboard state without polluting model context."""
+    state = _build_dashboard_state(
+        workspace_dir=workspace_dir,
+        limit=limit,
+        since_calibration=since_calibration,
+        since_minutes=since_minutes,
+    )
+    return _app_result("ok", state)
+
+
+@mcp.tool(meta=_APP_ONLY_META)
+def app_calibrate_pool(
+    engine: str,
+    remaining: float,
+    low_threshold: float | None = None,
+    critical_threshold: float | None = None,
+    note: str = "",
+) -> mcp_types.CallToolResult:
+    """App-only tool: calibrate a quota pool directly from the dashboard UI."""
+    if not engine.strip():
+        return _app_result("engine 不能为空", {"ok": False, "error": "engine 不能为空"}, is_error=True)
+    cfg = load_config()
+    ledger = QuotaLedger(cfg.quota_path)
+    updated = ledger.calibrate(
+        engine=engine,
+        remaining=remaining,
+        low_threshold=low_threshold,
+        critical_threshold=critical_threshold,
+        note=note,
+    )
+    state = _build_dashboard_state()
+    return _app_result("ok", {"ok": True, "updated": updated, "state": state})
+
+
+@mcp.tool(meta=_APP_ONLY_META)
+def app_deduct_external(
+    engine: str,
+    amount: float,
+    note: str = "",
+) -> mcp_types.CallToolResult:
+    """App-only tool: log external desktop/terminal session consumption from the dashboard UI."""
+    if not engine.strip() or float(amount) <= 0:
+        return _app_result(
+            "engine 不能为空且 amount 必须大于 0",
+            {"ok": False, "error": "engine 不能为空且 amount 必须大于 0"},
+            is_error=True,
+        )
+    cfg = load_config()
+    ledger = QuotaLedger(cfg.quota_path)
+    recorder = StatsRecorder(cfg.stats_path)
+    val = round(float(amount), 4)
+    event_id = uuid.uuid4().hex[:16]
+    sid = current_session_id()
+    updated = ledger.deduct(
+        engine=engine,
+        amount=val,
+        source="manual",
+        event_id=event_id,
+        session_id=sid,
+    )
+    if updated is None:
+        return _app_result(
+            f"账户池 `{engine}` 尚未初始化，请先校准余额",
+            {"ok": False, "error": f"账户池 `{engine}` 尚未初始化，请先校准余额"},
+            is_error=True,
+        )
+    recorder.record(
+        tool="manage_quota_budget",
+        engine=engine.strip(),
+        tier="external_session",
+        ok=True,
+        duration_ms=0,
+        reason="manual_deduct",
+        task_summary=note.strip() or "外部会话手工补记",
+        usage=UsageMetrics(reported_credits=val, usage_source="manual"),
+        event_id=event_id,
+        session_id=sid,
+        deducted_credits=val,
+        deduct_source="manual",
+    )
+    state = _build_dashboard_state()
+    return _app_result("ok", {"ok": True, "event_id": event_id, "updated": updated, "state": state})
+
+
+@mcp.tool(meta=_APP_ONLY_META)
+def app_reconcile_stats() -> mcp_types.CallToolResult:
+    """App-only tool: force reconcile unapplied stats.jsonl events into quotas.json."""
+    cfg = load_config()
+    ledger = QuotaLedger(cfg.quota_path)
+    reconciled = ledger.reconcile_from_stats(cfg.stats_path)
+    state = _build_dashboard_state()
+    return _app_result("ok", {"ok": True, "reconciled": reconciled, "state": state})
+
+
+@mcp.tool(meta=_APP_ONLY_META)
+def app_run_health_check(deep: bool = False) -> mcp_types.CallToolResult:
+    """App-only tool: run shallow or deep CLI health checks from the dashboard UI."""
+    cfg = load_config()
+    health = probe_cli_health(cfg, deep=deep)
+    return _app_result("ok", {"ok": True, "health": health})
+
+
+@mcp.tool(meta=_APP_ONLY_META)
+def app_save_bridge_config(
+    scan_engine: str = "",
+    relay_chain: list[str] | None = None,
+    doubao_model: str = "",
+    doubao_code_effort: str = "",
+    workbuddy_model: str = "",
+    qoder_model: str = "",
+    gemini_fallback_model: str = "",
+) -> mcp_types.CallToolResult:
+    """App-only tool: persist global user bridge.config.json preferences from the dashboard UI."""
+    updates: dict[str, Any] = {}
+    if scan_engine.strip():
+        updates["scan_engine"] = scan_engine.strip()
+    if relay_chain:
+        updates["relay_chain"] = [str(item).strip() for item in relay_chain if str(item).strip()]
+    if doubao_model.strip():
+        updates["doubao_model"] = doubao_model.strip()
+    if doubao_code_effort.strip():
+        updates["doubao_code_effort"] = doubao_code_effort.strip()
+    if workbuddy_model.strip():
+        updates["workbuddy_model"] = workbuddy_model.strip()
+    if qoder_model.strip():
+        updates["qoder_model"] = qoder_model.strip()
+    if gemini_fallback_model.strip():
+        updates["gemini_fallback_model"] = gemini_fallback_model.strip()
+
+    saved = save_user_config_updates(updates)
+    state = _build_dashboard_state()
+    return _app_result("ok", {"ok": True, "saved": saved, "state": state})
+
+
+@mcp.tool(meta=_APP_ONLY_META)
+def app_discover_clis() -> mcp_types.CallToolResult:
+    """App-only tool: scan PATH and standard install dirs for built-in, preset, and custom CLIs."""
+    cfg = load_config()
+    clis = discover_installed_clis(cfg)
+    state = _build_dashboard_state()
+    return _app_result("ok", {"ok": True, "clis": clis, "state": state})
+
+
+@mcp.tool(meta=_APP_ONLY_META)
+def app_upsert_custom_engine(
+    name: str,
+    executables: list[str],
+    args: list[str] | None = None,
+    model: str = "",
+    timeout_sec: int = 600,
+    add_to_relay: bool = True,
+) -> mcp_types.CallToolResult:
+    """App-only tool: add or update a custom CLI engine in user bridge.config.json."""
+    try:
+        result = upsert_custom_engine(
+            name=name,
+            executables=executables,
+            args=args,
+            model=model,
+            timeout_sec=timeout_sec,
+            add_to_relay=add_to_relay,
+        )
+    except ValueError as exc:
+        return _app_result(str(exc), {"ok": False, "error": str(exc)}, is_error=True)
+
+    state = _build_dashboard_state()
+    return _app_result("ok", {"ok": True, "result": result, "state": state})
+
+
+@mcp.tool(meta=_APP_ONLY_META)
+def app_delete_custom_engine(name: str) -> mcp_types.CallToolResult:
+    """App-only tool: delete a custom CLI engine and clean up relay_chain / scan_engine."""
+    try:
+        result = delete_custom_engine(name=name)
+    except ValueError as exc:
+        return _app_result(str(exc), {"ok": False, "error": str(exc)}, is_error=True)
+
+    state = _build_dashboard_state()
+    return _app_result("ok", {"ok": True, "result": result, "state": state})
 
 
 def main() -> None:

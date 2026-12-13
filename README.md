@@ -30,6 +30,8 @@
 - **跨平台进程树超时清理**：同时兼容 Windows（`CREATE_NEW_PROCESS_GROUP` + `taskkill /T`）与 macOS / Linux（`start_new_session` + `killpg`），杜绝子进程超时残留。
 - **原子化交接单管理**：基于 HTML 注释锚点 + 同目录临时文件原子替换更新 `HANDOFF.md`，支持追加模式（`append=True`）与工作区路径防穿越校验。
 - **深度健康检查与协作战报**：支持 CLI 版本与登录态轻量探测（脱敏输出）；自动解析各 CLI 的 JSON 用量与 `Git` 文件变动数，在每次工具返回顶部附带单行 `[协作回执]`，并支持通过 `get_bridge_stats(format="markdown")` 一键输出协作分工与积分参考战报。
+- **原生交互式 MCP App 控制台（v0.6.0）**：内置 `open_relay_dashboard`（支持 Antigravity 对话内嵌、侧边栏 `+` 菜单及左侧全局入口），提供额度总览与一键校准、跨会话战报明细、接力顺位配置和 CLI 体检 4 大面板，面板交互零主模型 Token 消耗。
+- **标准 Antigravity Plugin 形态**：仓库内置 `plugin/` 目录与跨平台一键安装脚本（`scripts/install-plugin.ps1` / `install-plugin.sh`），支持一键启停整套 MCP 工具、省额度路由规则与 Skill。
 
 ---
 
@@ -55,7 +57,7 @@ flowchart LR
 
 ## 快速开始
 
-### 1. 安装
+### 1. 安装（通用 MCP 或 Antigravity Plugin）
 
 ```bash
 git clone https://github.com/HHH-SABER/mcp-cli-relay.git
@@ -64,6 +66,18 @@ pip install -e ".[dev]"
 ```
 
 安装完成后，系统会提供 `local-cli-bridge` 命令（也支持 `python -m local_cli_bridge`）。
+
+如果你使用 **Antigravity IDE**，推荐直接一键安装为标准 **Antigravity Plugin**（自动挂载原生「多模型控制台」MCP App + 省额度路由规则 + Skill，可在 Customizations 页面一键开关）：
+
+```powershell
+# Windows (PowerShell)
+.\scripts\install-plugin.ps1
+```
+
+```bash
+# macOS / Linux
+bash ./scripts/install-plugin.sh
+```
 
 ### 2. 配置 MCP 客户端
 
@@ -110,8 +124,9 @@ pip install -e ".[dev]"
 | `execute_with_doubao` | 显式调用豆包编码模式（默认 `DeepSeek V4.1 Flash --effort max`）执行大工程量施工 | `effort`, `append`, `handoff_path` |
 | `execute_with_workbuddy` | 显式调用 WorkBuddy (`codebuddy`, 默认 `glm-5.3-flash`) 执行中小工作量任务 | `append: bool = False`, `handoff_path: str = ""` |
 | `execute_with_qoder` | 按工作量/难度与剩余额度智能调度接力链执行编码任务，含脏工作区熔断 | `workload`, `difficulty`, `preferred_engine`, `context_files`, `allow_dirty_fallback` |
-| `manage_quota_budget` | 查询或校准各 CLI 账户池剩余积分与警戒阈值（`status` / `set`） | `action`, `engine`, `remaining`, `low_threshold`, `critical_threshold` |
-| `get_bridge_stats` | 汇总调用次数、引擎分布、Tokens、参考积分及各池子参考余量；`format="markdown"` 输出战报 | `limit`, `workspace_dir`, `since_minutes`, `format` |
+| `manage_quota_budget` | 查询、校准、补记外部消耗或跨会话对账各 CLI 账户池积分（支持内嵌交互面板） | `action` (`status`/`set`/`deduct`/`reconcile`), `engine`, `remaining`, `amount` |
+| `get_bridge_stats` | 汇总跨会话调用次数、引擎分布、Tokens、记扣及剩余额度；`format="markdown"` 输出战报 | `limit`, `workspace_dir`, `since_minutes`, `since_calibration`, `format` |
+| `open_relay_dashboard` | 打开原生交互式「多模型控制台」MCP App（`aux_pane` + `global` 双入口） | `tab` (`overview`/`stats`/`routing`/`health`), `workspace_dir` |
 
 ---
 

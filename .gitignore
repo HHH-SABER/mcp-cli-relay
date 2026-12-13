@@ -9,6 +9,7 @@ build/
 .pytest_cache/
 .coverage
 htmlcov/
+ui-src/node_modules/
 
 # Virtual environments
 .venv/

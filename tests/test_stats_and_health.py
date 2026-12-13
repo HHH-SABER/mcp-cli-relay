@@ -80,6 +80,7 @@ def test_stats_recorder_and_tool_summary(tmp_path: Path, monkeypatch) -> None:
     assert "改 2 文件" in md
     assert "all_failed" not in md
     assert "Antigravity 主大脑" in md
+    assert "实际入账记扣" in md
 
 
 def test_check_bridge_health_shallow_and_deep_redacts_tokens(tmp_path: Path, monkeypatch) -> None:
