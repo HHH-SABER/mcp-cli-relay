@@ -51,5 +51,14 @@ if ($UseLocalPython) {
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($InstalledMcpPath, ($McpObj | ConvertTo-Json -Depth 10), $Utf8NoBom)
 
+$InstalledHooksPath = Join-Path $TargetDir "hooks.json"
+if ($UseLocalPython -and (Test-Path $InstalledHooksPath)) {
+    $HooksObj = Get-Content $InstalledHooksPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $PyCmdPart = if ($ResolvedPython -match '\s') { "`"$ResolvedPython`"" } else { $ResolvedPython }
+    $HooksObj.'mcp-cli-relay-auto-route'.PreInvocation[0].command = "$PyCmdPart hooks/pre_invocation.py"
+    [System.IO.File]::WriteAllText($InstalledHooksPath, ($HooksObj | ConvertTo-Json -Depth 10), $Utf8NoBom)
+    Write-Host "已配置 PreInvocation 自动路由钩子使用: $ResolvedPython" -ForegroundColor Cyan
+}
+
 Write-Host "插件已安装到: $TargetDir" -ForegroundColor Green
 Write-Host "请在 Antigravity 的 Customizations 页面启用/查看 $PluginName。"

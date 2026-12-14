@@ -239,3 +239,74 @@ def test_antigravity_plugin_bundle_is_valid() -> None:
     assert (plugin_dir / "mcp_config.json").is_file()
     assert (plugin_dir / "rules" / "AGENTS.md").is_file()
     assert (plugin_dir / "skills" / "multi-model-relay" / "SKILL.md").is_file()
+    assert (plugin_dir / "hooks.json").is_file()
+    assert (plugin_dir / "hooks" / "pre_invocation.py").is_file()
+
+    hooks_cfg = json.loads((plugin_dir / "hooks.json").read_text(encoding="utf-8"))
+    assert hooks_cfg["mcp-cli-relay-auto-route"]["enabled"] is True
+    assert hooks_cfg["mcp-cli-relay-auto-route"]["PreInvocation"][0]["command"].endswith("pre_invocation.py")
+
+
+def test_pre_invocation_hook_protojson_contract(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[1]
+    hook_script = repo_root / "plugin" / "hooks" / "pre_invocation.py"
+    quota_file = tmp_path / "quotas.json"
+    quota_file.write_text(
+        json.dumps(
+            {
+                "pools": {
+                    "doubao": {"remaining": 7727.0, "low_threshold": 800, "critical_threshold": 200},
+                    "workbuddy": {"remaining": 426.44, "low_threshold": 150, "critical_threshold": 50},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ)
+    env["BRIDGE_QUOTA_PATH"] = str(quota_file)
+    env["BRIDGE_CONFIG_PATH"] = str(tmp_path / "missing_cfg.json")
+    env.pop("BRIDGE_DISABLE_AUTO_HOOK", None)
+
+    def run_hook(payload: dict, extra_env: dict[str, str] | None = None) -> dict:
+        run_env = {**env, **(extra_env or {})}
+        proc = subprocess.run(
+            [sys.executable, str(hook_script)],
+            input=json.dumps(payload, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=run_env,
+            timeout=5,
+        )
+        assert proc.returncode == 0
+        return json.loads(proc.stdout)
+
+    # Case 1: invocationNum=0 on coding task -> injects strict PreInvocationHookResult
+    out_coding = run_hook({"invocationNum": 0, "lastUserInput": "帮我修复登录页按钮重叠的 bug"})
+    assert set(out_coding.keys()) == {"injectSteps", "terminationBehavior"}
+    assert out_coding["terminationBehavior"] == ""
+    msg = out_coding["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "[mcp-cli-relay 自动协作提醒]" in msg
+    assert "≤3 文件" in msg
+    assert "doubao:7727(充足)" in msg
+    assert "workbuddy:426.44(充足)" in msg
+
+    # Case 2: invocationNum > 0 -> silent {}
+    assert run_hook({"invocationNum": 1, "lastUserInput": "帮我修复登录页按钮重叠的 bug"}) == {}
+
+    # Case 3: academic exemption -> silent {}
+    assert run_hook({"invocationNum": 0, "lastUserInput": "帮我润色本科毕业论文第三章"}) == {}
+
+    # Case 4: env disable -> silent {}
+    assert (
+        run_hook(
+            {"invocationNum": 0, "lastUserInput": "帮我修复登录页按钮重叠的 bug"},
+            extra_env={"BRIDGE_DISABLE_AUTO_HOOK": "1"},
+        )
+        == {}
+    )

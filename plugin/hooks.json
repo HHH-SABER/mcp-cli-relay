@@ -1,0 +1,12 @@
+{
+  "mcp-cli-relay-auto-route": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python hooks/pre_invocation.py",
+        "timeout": 5
+      }
+    ]
+  }
+}
