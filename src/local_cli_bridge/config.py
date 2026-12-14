@@ -14,10 +14,12 @@ from typing import Any
 from .quota import default_quota_path
 
 MAX_OUTPUT_CHARS = 16000
-DOUBAO_TIMEOUT_SEC = 300
+DOUBAO_TIMEOUT_SEC = 240
 CODING_CLI_TIMEOUT_SEC = 600
 GEMINI_API_TIMEOUT_SEC = 120
 HEALTH_PROBE_TIMEOUT_SEC = 10
+DEFAULT_MCP_SOFT_WAIT_SEC = 120
+MAX_MCP_SOFT_WAIT_SEC = 150
 
 DEFAULT_DOUBAO_MODEL = "person-deepseek-v4-1-flash-261017"
 DEFAULT_DOUBAO_SCAN_EFFORT = "medium"
@@ -133,6 +135,7 @@ class BridgeConfig:
     coding_cli_timeout_sec: int = CODING_CLI_TIMEOUT_SEC
     gemini_api_timeout_sec: int = GEMINI_API_TIMEOUT_SEC
     health_probe_timeout_sec: int = HEALTH_PROBE_TIMEOUT_SEC
+    mcp_soft_wait_sec: int = DEFAULT_MCP_SOFT_WAIT_SEC
     json_output_mode: bool = True
     credit_multipliers: dict[str, float] = field(
         default_factory=lambda: dict(DEFAULT_CREDIT_MULTIPLIERS)
@@ -373,6 +376,12 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
         os.environ.get("HEALTH_PROBE_TIMEOUT_SEC", file_data.get("health_probe_timeout_sec")),
         HEALTH_PROBE_TIMEOUT_SEC,
     )
+    raw_soft_wait = _parse_int(
+        os.environ.get("BRIDGE_MCP_SOFT_WAIT_SEC", file_data.get("mcp_soft_wait_sec")),
+        DEFAULT_MCP_SOFT_WAIT_SEC,
+        minimum=5,
+    )
+    mcp_soft_wait = min(MAX_MCP_SOFT_WAIT_SEC, max(5, raw_soft_wait))
 
     json_output_mode = _parse_bool(
         os.environ.get("BRIDGE_JSON_OUTPUT", file_data.get("json_output_mode", True)),
@@ -402,6 +411,7 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
         coding_cli_timeout_sec=coding_timeout,
         gemini_api_timeout_sec=gemini_timeout,
         health_probe_timeout_sec=probe_timeout,
+        mcp_soft_wait_sec=mcp_soft_wait,
         json_output_mode=json_output_mode,
         credit_multipliers=credit_multipliers,
         custom_engines=custom_engines,

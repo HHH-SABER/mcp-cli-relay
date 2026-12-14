@@ -20,7 +20,8 @@ description: 使用与管理 mcp-cli-relay 多模型 CLI 桥接插件：打开�
 
 在 `<workspace>/bridge.config.json` 或 `~/.local-cli-bridge/bridge.config.json` 中声明 `scan_engine`、`relay_chain` 与 `custom_engines`，即可将默认引擎无缝替换为 `claude`、`codex`、`gemini`、`aider`、`opencode` 等任意支持 stdin 非交互执行的 CLI 工具。
 
-## 4. 常见排障
+## 4. 常见排障与防超时续等
 
-* 运行 `check_bridge_health(deep=True)` 或控制台「CLI 体检」核验可执行文件路径、登录状态和可用模型。
-* 若接力链触发 `dirty_workspace_abort` 熔断，先检查 `git status` 确认半成品改动，再决定回滚或显式传 `allow_dirty_fallback=True` 续跑。
+* **遇到 `[后台任务运行中 | job_id: ...]`**：说明任务已超过默认 120 秒软等待窗口但仍在后台正常跑，切勿重跑或让主大脑接手返工，直接调用 `wait_bridge_job(job_id="...", wait_sec=120)` 续等直至拿到完整结果（也可用 `list_bridge_jobs` 查看运行中任务）。
+* **账户池误锁或触发 30 分钟熔断冷却**：额度充足但显示「已耗尽」时，可在控制台卡片点 **「解除熔断」**，或调用 `manage_quota_budget(action="unlock", engine="<pool>")`。
+* **健康检查与熔断恢复**：运行 `check_bridge_health(deep=True)` 或控制台「CLI 体检」核验可执行文件路径、登录状态和可用模型；若接力链触发 `dirty_workspace_abort` 熔断，先检查 `git status` 确认半成品改动，再决定回滚或显式传 `allow_dirty_fallback=True` 续跑。

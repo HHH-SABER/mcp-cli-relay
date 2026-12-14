@@ -357,3 +357,48 @@ def test_concurrent_quota_deductions_are_lossless(tmp_path: Path) -> None:
     assert snap["pools"]["qoder"]["remaining"] == 70.0
     assert snap["pools"]["qoder"]["spent_since_calibration"] == 30.0
     assert snap["pools"]["qoder"]["sessions_count_since_calibration"] == 3
+
+
+def test_timeout_never_marks_exhausted_and_cooldown_auto_recovers(tmp_path: Path, monkeypatch) -> None:
+    from datetime import datetime, timedelta, timezone
+    from local_cli_bridge.server import scan_with_doubao
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    stats_file = tmp_path / "stats.jsonl"
+    quota_file = tmp_path / "quotas.json"
+    monkeypatch.setenv("BRIDGE_STATS_PATH", str(stats_file))
+    monkeypatch.setenv("BRIDGE_QUOTA_PATH", str(quota_file))
+
+    manage_quota_budget(action="set", engine="doubao", remaining=7727.0)
+    monkeypatch.setattr("local_cli_bridge.engines.resolve_cli", lambda _names: "doubao.cmd")
+    monkeypatch.setattr("local_cli_bridge.engines.get_git_status_snapshot", lambda _ws: [])
+    # Even if partial stdout includes 'quota' / 'login', code=-1 timeout must classify as 'timeout'
+    monkeypatch.setattr(
+        "local_cli_bridge.engines.run_cli_subprocess",
+        lambda *_a, **_kw: (False, -1, "scanning login and quota files...", "执行超时（超过 240 秒）。"),
+    )
+
+    out = scan_with_doubao(str(ws), "扫库")
+    assert "[scan_with_doubao 失败]" in out
+
+    status = json.loads(manage_quota_budget(action="status"))
+    assert status["pools"]["doubao"]["status"] == "healthy"
+    assert status["pools"]["doubao"]["temporarily_exhausted"] is False
+
+    # Genuine mark_exhausted expires automatically after cooldown_minutes
+    ledger = QuotaLedger(quota_file)
+    ledger.mark_exhausted("doubao", cooldown_minutes=1)
+    assert ledger.get_status("doubao") == "exhausted"
+
+    raw = ledger._load()
+    raw["pools"]["doubao"]["exhausted_until"] = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+    ledger._save(raw)
+    assert ledger.get_status("doubao") == "healthy"
+
+    # Manual unlock clears flag immediately
+    ledger.mark_exhausted("doubao", cooldown_minutes=30)
+    assert ledger.get_status("doubao") == "exhausted"
+    unlocked = json.loads(manage_quota_budget(action="unlock", engine="doubao"))
+    assert unlocked["ok"] is True
+    assert unlocked["updated"]["status"] == "healthy"

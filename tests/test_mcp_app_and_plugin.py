@@ -19,11 +19,15 @@ from local_cli_bridge.server import (
     app_reconcile_stats,
     app_run_health_check,
     app_save_bridge_config,
+    app_unlock_pool,
     app_upsert_custom_engine,
+    list_bridge_jobs,
     manage_quota_budget,
     mcp,
     open_relay_dashboard,
     relay_dashboard_html,
+    scan_with_doubao,
+    wait_bridge_job,
 )
 
 
@@ -50,6 +54,7 @@ def test_mcp_app_resource_and_tool_metadata() -> None:
         "app_discover_clis",
         "app_upsert_custom_engine",
         "app_delete_custom_engine",
+        "app_unlock_pool",
     ):
         assert by_name[app_only_tool].meta == {"ui": {"visibility": ["app"]}}
 
@@ -154,6 +159,58 @@ def test_cli_discovery_and_custom_engine_crud(tmp_path: Path, monkeypatch) -> No
     assert "claude_code" not in saved_after["custom_engines"]
     assert "claude_code" not in saved_after["relay_chain"]
     assert saved_after["scan_engine"] == "doubao"
+
+
+def test_soft_wait_background_job_handoff_and_app_unlock(tmp_path: Path, monkeypatch) -> None:
+    import re
+    import time
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    stats_file = tmp_path / "stats.jsonl"
+    quota_file = tmp_path / "quotas.json"
+    monkeypatch.setenv("BRIDGE_STATS_PATH", str(stats_file))
+    monkeypatch.setenv("BRIDGE_QUOTA_PATH", str(quota_file))
+    monkeypatch.setenv("BRIDGE_PERSIST_JOBS", "0")
+
+    from local_cli_bridge.quota import QuotaLedger
+
+    manage_quota_budget(action="set", engine="doubao", remaining=7727.0)
+    QuotaLedger(quota_file).mark_exhausted("doubao")
+    res_unlock = app_unlock_pool(engine="doubao")
+    assert res_unlock.structured_content["ok"] is True
+    assert res_unlock.structured_content["updated"]["status"] == "healthy"
+
+    monkeypatch.setattr("local_cli_bridge.engines.resolve_cli", lambda _names: "doubao.cmd")
+    monkeypatch.setattr("local_cli_bridge.engines.get_git_status_snapshot", lambda _ws: [])
+
+    def slow_cli(*_a, **_kw):
+        time.sleep(0.25)
+        out = json.dumps(
+            {
+                "type": "result",
+                "subtype": "success",
+                "result": {"type": "text", "content": "异步后台扫描已完成"},
+                "tool_calls": [{"name": "read"}],
+            },
+            ensure_ascii=False,
+        )
+        return True, 0, out, ""
+
+    monkeypatch.setattr("local_cli_bridge.engines.run_cli_subprocess", slow_cli)
+
+    first_resp = scan_with_doubao(str(ws), "慢扫描测试", wait_sec=0.05)
+    assert "[后台任务运行中" in first_resp
+    m = re.search(r"job_id:\s*(job-[a-z0-9]+)", first_resp)
+    assert m is not None
+    job_id = m.group(1)
+
+    jobs_payload = json.loads(list_bridge_jobs())
+    assert any(j["job_id"] == job_id for j in jobs_payload["jobs"])
+
+    final_resp = wait_bridge_job(job_id=job_id, wait_sec=5.0)
+    assert "[scan_with_doubao 成功" in final_resp
+    assert "异步后台扫描已完成" in final_resp
 
 
 def test_antigravity_plugin_bundle_is_valid() -> None:

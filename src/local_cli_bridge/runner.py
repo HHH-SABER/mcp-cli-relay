@@ -9,27 +9,71 @@ import subprocess
 
 from .config import MAX_OUTPUT_CHARS
 
-AUTH_OR_QUOTA_PATTERNS = (
+AUTH_ERROR_PATTERNS = (
     "not logged in",
-    "login",
-    "authenticate",
+    "please login",
+    "please log in",
+    "login required",
+    "authentication failed",
+    "unauthenticated",
     "unauthorized",
     "invalid api key",
-    "quota",
-    "insufficient",
-    "credit",
-    "rate limit",
-    "exceeded",
-    "expired",
-    "401",
-    "403",
-    "429",
-    "未登录",
-    "登录",
+    "api key not valid",
+    "api_key_invalid",
+    "token expired",
+    "session expired",
+    "http 401",
+    "status 401",
+    "error 401",
+    "http 403",
+    "status 403",
+    "账号未登录",
+    "尚未登录",
+    "请先登录",
+    "请先执行 login",
+    "登录已过期",
+    "身份验证失败",
+)
+
+QUOTA_EXHAUSTED_PATTERNS = (
+    "insufficient quota",
+    "insufficient credits",
+    "insufficient balance",
+    "out of credits",
+    "quota exceeded",
+    "credit limit",
+    "credits exhausted",
+    "rate limit exceeded",
+    "rate_limit_exceeded",
+    "too many requests",
+    "resource_exhausted",
+    "http 429",
+    "status 429",
+    "error 429",
     "额度不足",
     "余额不足",
-    "已过期",
+    "积分不足",
+    "额度已用完",
+    "配额已用尽",
+    "请求过于频繁",
 )
+
+AUTH_OR_QUOTA_PATTERNS = AUTH_ERROR_PATTERNS + QUOTA_EXHAUSTED_PATTERNS
+
+
+def _diagnostic_error_text(stdout: str, stderr: str) -> str:
+    """Extract error-diagnostic text without scanning large codebase stdout dumps."""
+    err = (stderr or "").strip()
+    out = (stdout or "").strip()
+    parts: list[str] = []
+    if err:
+        parts.append(err)
+    if out:
+        if not err and len(out) <= 1500:
+            parts.append(out)
+        elif not err:
+            parts.append(out[-400:])
+    return "\n".join(parts).lower()
 
 
 def truncate_output(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
@@ -60,10 +104,21 @@ def build_subprocess_env() -> dict[str, str]:
     return env
 
 
+def looks_like_quota_exhausted(stdout: str, stderr: str) -> bool:
+    """Detect genuine quota, credit, or rate-limit exhaustion errors."""
+    diag = _diagnostic_error_text(stdout, stderr)
+    return bool(diag) and any(marker in diag for marker in QUOTA_EXHAUSTED_PATTERNS)
+
+
+def looks_like_auth_error(stdout: str, stderr: str) -> bool:
+    """Detect authentication or login failures."""
+    diag = _diagnostic_error_text(stdout, stderr)
+    return bool(diag) and any(marker in diag for marker in AUTH_ERROR_PATTERNS)
+
+
 def looks_like_auth_or_quota_error(stdout: str, stderr: str) -> bool:
     """Detect common authentication, quota, or rate-limit errors in CLI output."""
-    combined = f"{stdout}\n{stderr}".lower()
-    return any(marker in combined for marker in AUTH_OR_QUOTA_PATTERNS)
+    return looks_like_quota_exhausted(stdout, stderr) or looks_like_auth_error(stdout, stderr)
 
 
 def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:

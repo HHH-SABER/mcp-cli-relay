@@ -19,6 +19,9 @@ interface PoolInfo {
   note?: string;
   status: string;
   status_label?: string;
+  temporarily_exhausted?: boolean;
+  exhausted_until?: string | null;
+  exhausted_reason?: string;
   learned_rates?: {
     credits_per_minute?: number;
     credits_per_1k_tokens?: number;
@@ -306,7 +309,17 @@ function renderOverview(): string {
               <div class="meta-line">警戒阈值: 偏低 ≤ ${fmtNum(info.low_threshold)} / 告急 ≤ ${fmtNum(info.critical_threshold)}</div>
               ${rateText ? `<div class="meta-line">${esc(rateText)}</div>` : ""}
               ${info.note ? `<div class="meta-line">${esc(info.note)}</div>` : ""}
+              ${
+                info.status === "exhausted" && info.remaining > 0
+                  ? `<div class="meta-line" style="color:var(--bad);">临时熔断${info.exhausted_until ? `（自动恢复：${esc(fmtTime(info.exhausted_until))}）` : ""}</div>`
+                  : ""
+              }
               <div class="card-actions">
+                ${
+                  info.status === "exhausted" && info.remaining > 0
+                    ? `<button class="btn primary sm" data-action="unlock-pool" data-pool="${esc(poolKey)}" ${busy ? "disabled" : ""}>解除熔断</button>`
+                    : ""
+                }
                 <button class="btn sm" data-action="toggle-form" data-pool="${esc(poolKey)}" data-mode="calibrate">校准余量</button>
                 <button class="btn sm" data-action="toggle-form" data-pool="${esc(poolKey)}" data-mode="deduct">补记外部消耗</button>
               </div>
@@ -801,6 +814,22 @@ document.addEventListener("click", async (ev) => {
   } else if (action === "close-form") {
     expandedForm = null;
     render();
+  } else if (action === "unlock-pool") {
+    const pool = target.getAttribute("data-pool") || "";
+    if (!pool || busy) return;
+    busy = true;
+    render();
+    try {
+      const res = await app.callServerTool({ name: "app_unlock_pool", arguments: { engine: pool } });
+      const payload = extractPayload(res) as { ok?: boolean; error?: string; state?: DashboardState } | null;
+      if (payload?.state) applyState(payload.state);
+      showToast(payload?.ok === false ? payload.error || "解除失败" : `已解除 ${pool} 的临时熔断状态`, payload?.ok === false);
+    } catch (err) {
+      showToast(`解除失败: ${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      busy = false;
+      render();
+    }
   } else if (action === "reconcile") {
     if (busy) return;
     busy = true;

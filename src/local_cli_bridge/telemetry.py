@@ -19,7 +19,16 @@ DEFAULT_CREDITS_PER_1K_TOKENS: dict[str, float] = {
     "qoder": 0.03,
 }
 
-_NO_BACKEND_REASONS = frozenset({"missing_cli", "auth_or_quota", "unknown_engine", "missing_api_key"})
+_NO_BACKEND_REASONS = frozenset(
+    {
+        "missing_cli",
+        "auth_or_quota",
+        "auth_error",
+        "quota_exhausted",
+        "unknown_engine",
+        "missing_api_key",
+    }
+)
 
 
 @dataclass(frozen=True)

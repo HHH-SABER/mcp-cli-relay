@@ -27,6 +27,12 @@ def test_looks_like_auth_or_quota_error() -> None:
     assert looks_like_auth_or_quota_error("", "Error 429: Rate limit exceeded")
     assert looks_like_auth_or_quota_error("账号未登录，请先执行 login", "")
     assert not looks_like_auth_or_quota_error("SyntaxError: invalid syntax", "")
+    # Large codebase stdout containing words like login/credit/quota/403 must not false-positive
+    codebase_dump = (
+        "class LoginController { int credit = 10; String quota = 'ok'; int code = 403; }\n" * 60
+    )
+    assert not looks_like_auth_or_quota_error(codebase_dump, "")
+    assert not looks_like_auth_or_quota_error(codebase_dump, "执行超时（超过 240 秒）。")
 
 
 def test_run_cli_subprocess_success(tmp_path: Path, monkeypatch) -> None:

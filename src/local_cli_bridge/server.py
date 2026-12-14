@@ -35,12 +35,14 @@ from .engines import (
     validate_workspace,
 )
 from .handoff import update_handoff_section
+from .jobs import JobManager
 from .quota import QuotaLedger, _parse_iso_ts
 from .runner import diff_git_snapshots, get_git_status_snapshot
 from .stats import StatsRecorder, current_session_id
 from .telemetry import UsageMetrics, format_receipt_banner
 
 mcp = MCPServer("local-cli-bridge")
+_JOB_MANAGER = JobManager()
 
 APP_URI = "ui://mcp-cli-relay/dashboard.html"
 _INLINE_UI_META: dict[str, Any] = {"ui": {"resourceUri": APP_URI}}
@@ -136,6 +138,7 @@ def _build_dashboard_state(
         "cross_session": cross_session,
         "stats": stats_summary,
         "records": list(reversed(records)),
+        "active_jobs": _JOB_MANAGER.list_jobs(),
         "discovered_clis": discover_installed_clis(cfg),
         "config": {
             "config_source": cfg.config_source,
@@ -216,79 +219,93 @@ def scan_with_doubao(
     write_handoff: bool = True,
     append: bool = False,
     handoff_path: str = "",
+    wait_sec: float | None = None,
 ) -> str:
     """调用配置的只读扫描引擎（默认豆包 CLI，可替换为其他 CLI）扫描全库或长文档，并将摘要与协作回执写入交接单模块一。"""
     workspace = validate_workspace(workspace_dir)
     cfg = load_config(workspace)
-    recorder = StatsRecorder(cfg.stats_path)
-    ledger = QuotaLedger(cfg.quota_path)
-    started = time.monotonic()
-
-    res = invoke_scan_engine(workspace, task, model, cfg)
-    duration_ms = res.duration_ms or int((time.monotonic() - started) * 1000)
-
-    event_id = uuid.uuid4().hex[:16]
     sid = current_session_id()
-    deducted, deduct_source = _deduct_ledger_for_result(
-        ledger, res.engine, res, event_id=event_id, session_id=sid
-    )
-    recorder.record(
-        tool="scan_with_doubao",
-        engine=res.engine,
-        tier="scan",
-        ok=res.ok,
-        duration_ms=duration_ms,
-        fallback_count=0,
-        reason=res.reason,
-        output_chars=len(res.output) if res.ok else 0,
-        workspace=str(workspace),
-        model=res.model,
-        task_summary=task,
-        changed_files=res.changed_files,
-        usage=res.usage,
-        event_id=event_id,
-        session_id=sid,
-        deducted_credits=deducted,
-        deduct_source=deduct_source,
-    )
+    effective_wait = cfg.mcp_soft_wait_sec if wait_sec is None else wait_sec
 
-    engine_tag = f" | 引擎: {res.engine}" if res.engine != "doubao" else ""
+    def _run() -> str:
+        recorder = StatsRecorder(cfg.stats_path)
+        ledger = QuotaLedger(cfg.quota_path)
+        started = time.monotonic()
 
-    if not res.ok:
-        warning = ""
+        res = invoke_scan_engine(workspace, task, model, cfg)
+        duration_ms = res.duration_ms or int((time.monotonic() - started) * 1000)
+
+        event_id = uuid.uuid4().hex[:16]
+        deducted, deduct_source = _deduct_ledger_for_result(
+            ledger, res.engine, res, event_id=event_id, session_id=sid
+        )
+        recorder.record(
+            tool="scan_with_doubao",
+            engine=res.engine,
+            tier="scan",
+            ok=res.ok,
+            duration_ms=duration_ms,
+            fallback_count=0,
+            reason=res.reason,
+            output_chars=len(res.output) if res.ok else 0,
+            workspace=str(workspace),
+            model=res.model,
+            task_summary=task,
+            changed_files=res.changed_files,
+            usage=res.usage,
+            event_id=event_id,
+            session_id=sid,
+            deducted_credits=deducted,
+            deduct_source=deduct_source,
+        )
+
+        engine_tag = f" | 引擎: {res.engine}" if res.engine != "doubao" else ""
+
+        if not res.ok:
+            warning = ""
+            if res.changed_files:
+                warning = "\n[警告：只读扫描期间工作区出现意外文件变化]\n" + "\n".join(
+                    f"- `{line}`" for line in res.changed_files
+                )
+            return f"[scan_with_doubao 失败{engine_tag}]\n{res.output}{warning}"
+
+        receipt = format_receipt_banner(
+            f"只读初筛 ({res.engine})",
+            res.model,
+            duration_ms,
+            res.usage,
+            changed_files=res.changed_files,
+        )
+        warning_prefix = ""
         if res.changed_files:
-            warning = "\n[警告：只读扫描期间工作区出现意外文件变化]\n" + "\n".join(
-                f"- `{line}`" for line in res.changed_files
+            changed = ", ".join(res.changed_files)
+            warning_prefix = f"[警告：只读扫描期间检测到工作区变化: {changed}]\n\n"
+
+        if write_handoff:
+            saved_path = update_handoff_section(
+                workspace,
+                1,
+                f"{receipt}\n\n{res.output}",
+                append=append,
+                handoff_path=handoff_path,
+                default_rel=cfg.handoff_path,
             )
-        return f"[scan_with_doubao 失败{engine_tag}]\n{res.output}{warning}"
+            return (
+                f"{receipt}\n"
+                f"[scan_with_doubao 成功{engine_tag} | 已写入 {saved_path} 模块一]\n\n"
+                f"{warning_prefix}{res.output}"
+            )
+        return f"{receipt}\n[scan_with_doubao 成功{engine_tag}]\n\n{warning_prefix}{res.output}"
 
-    receipt = format_receipt_banner(
-        f"只读初筛 ({res.engine})",
-        res.model,
-        duration_ms,
-        res.usage,
-        changed_files=res.changed_files,
+    _, text, _ = _JOB_MANAGER.submit_and_wait(
+        tool="scan_with_doubao",
+        engine_hint=cfg.scan_engine,
+        workspace=str(workspace),
+        task_summary=task,
+        fn=_run,
+        wait_sec=effective_wait,
     )
-    warning_prefix = ""
-    if res.changed_files:
-        changed = ", ".join(res.changed_files)
-        warning_prefix = f"[警告：只读扫描期间检测到工作区变化: {changed}]\n\n"
-
-    if write_handoff:
-        saved_path = update_handoff_section(
-            workspace,
-            1,
-            f"{receipt}\n\n{res.output}",
-            append=append,
-            handoff_path=handoff_path,
-            default_rel=cfg.handoff_path,
-        )
-        return (
-            f"{receipt}\n"
-            f"[scan_with_doubao 成功{engine_tag} | 已写入 {saved_path} 模块一]\n\n"
-            f"{warning_prefix}{res.output}"
-        )
-    return f"{receipt}\n[scan_with_doubao 成功{engine_tag}]\n\n{warning_prefix}{res.output}"
+    return text
 
 
 @mcp.tool()
@@ -300,68 +317,82 @@ def execute_with_doubao(
     write_handoff: bool = True,
     append: bool = False,
     handoff_path: str = "",
+    wait_sec: float | None = None,
 ) -> str:
     """显式调用豆包编码模式（默认 DeepSeek V4.1 Flash `--effort max`）执行大工程量开发与测试，并记录到模块三。"""
     workspace = validate_workspace(workspace_dir)
     cfg = load_config(workspace)
-    recorder = StatsRecorder(cfg.stats_path)
-    ledger = QuotaLedger(cfg.quota_path)
-    started = time.monotonic()
-
-    git_before = get_git_status_snapshot(workspace)
-    res = invoke_doubao_code(workspace, task, model, effort, cfg)
-    git_after = get_git_status_snapshot(workspace)
-    changed_files = diff_git_snapshots(git_before, git_after)
-    duration_ms = res.duration_ms or int((time.monotonic() - started) * 1000)
-
-    event_id = uuid.uuid4().hex[:16]
     sid = current_session_id()
-    deducted, deduct_source = _deduct_ledger_for_result(
-        ledger, "doubao_code", res, event_id=event_id, session_id=sid
-    )
-    recorder.record(
-        tool="execute_with_doubao",
-        engine="doubao_code",
-        tier="direct",
-        ok=res.ok,
-        duration_ms=duration_ms,
-        fallback_count=0,
-        reason=res.reason,
-        output_chars=len(res.output) if res.ok else 0,
-        workspace=str(workspace),
-        model=res.model,
-        task_summary=task,
-        changed_files=changed_files,
-        usage=res.usage,
-        event_id=event_id,
-        session_id=sid,
-        deducted_credits=deducted,
-        deduct_source=deduct_source,
-    )
+    effective_wait = cfg.mcp_soft_wait_sec if wait_sec is None else wait_sec
 
-    if not res.ok:
-        return f"[execute_with_doubao 失败]\n{res.output}"
+    def _run() -> str:
+        recorder = StatsRecorder(cfg.stats_path)
+        ledger = QuotaLedger(cfg.quota_path)
+        started = time.monotonic()
 
-    used_effort = effort.strip() or cfg.doubao_code_effort
-    receipt = format_receipt_banner(
-        f"Doubao Code CLI ({used_effort})",
-        res.model,
-        duration_ms,
-        res.usage,
-        changed_files=changed_files,
-    )
+        git_before = get_git_status_snapshot(workspace)
+        res = invoke_doubao_code(workspace, task, model, effort, cfg)
+        git_after = get_git_status_snapshot(workspace)
+        changed_files = diff_git_snapshots(git_before, git_after)
+        duration_ms = res.duration_ms or int((time.monotonic() - started) * 1000)
 
-    if write_handoff:
-        saved_path = update_handoff_section(
-            workspace,
-            3,
-            f"{receipt}\n\n**执行引擎**: Doubao Code CLI (`{res.model}`, effort=`{used_effort}`)\n\n{res.output}",
-            append=append,
-            handoff_path=handoff_path,
-            default_rel=cfg.handoff_path,
+        event_id = uuid.uuid4().hex[:16]
+        deducted, deduct_source = _deduct_ledger_for_result(
+            ledger, "doubao_code", res, event_id=event_id, session_id=sid
         )
-        return f"{receipt}\n[execute_with_doubao 成功 | 已写入 {saved_path} 模块三]\n\n{res.output}"
-    return f"{receipt}\n[execute_with_doubao 成功]\n\n{res.output}"
+        recorder.record(
+            tool="execute_with_doubao",
+            engine="doubao_code",
+            tier="direct",
+            ok=res.ok,
+            duration_ms=duration_ms,
+            fallback_count=0,
+            reason=res.reason,
+            output_chars=len(res.output) if res.ok else 0,
+            workspace=str(workspace),
+            model=res.model,
+            task_summary=task,
+            changed_files=changed_files,
+            usage=res.usage,
+            event_id=event_id,
+            session_id=sid,
+            deducted_credits=deducted,
+            deduct_source=deduct_source,
+        )
+
+        if not res.ok:
+            return f"[execute_with_doubao 失败]\n{res.output}"
+
+        used_effort = effort.strip() or cfg.doubao_code_effort
+        receipt = format_receipt_banner(
+            f"Doubao Code CLI ({used_effort})",
+            res.model,
+            duration_ms,
+            res.usage,
+            changed_files=changed_files,
+        )
+
+        if write_handoff:
+            saved_path = update_handoff_section(
+                workspace,
+                3,
+                f"{receipt}\n\n**执行引擎**: Doubao Code CLI (`{res.model}`, effort=`{used_effort}`)\n\n{res.output}",
+                append=append,
+                handoff_path=handoff_path,
+                default_rel=cfg.handoff_path,
+            )
+            return f"{receipt}\n[execute_with_doubao 成功 | 已写入 {saved_path} 模块三]\n\n{res.output}"
+        return f"{receipt}\n[execute_with_doubao 成功]\n\n{res.output}"
+
+    _, text, _ = _JOB_MANAGER.submit_and_wait(
+        tool="execute_with_doubao",
+        engine_hint="doubao_code",
+        workspace=str(workspace),
+        task_summary=task,
+        fn=_run,
+        wait_sec=effective_wait,
+    )
+    return text
 
 
 @mcp.tool()
@@ -373,67 +404,81 @@ def execute_with_workbuddy(
     write_handoff: bool = True,
     append: bool = False,
     handoff_path: str = "",
+    wait_sec: float | None = None,
 ) -> str:
     """显式调用腾讯 WorkBuddy CLI（默认 glm-5.3-flash）执行中小工作量编码与快速修复，并记录协作回执到模块三。"""
     workspace = validate_workspace(workspace_dir)
     cfg = load_config(workspace)
-    recorder = StatsRecorder(cfg.stats_path)
-    ledger = QuotaLedger(cfg.quota_path)
-    started = time.monotonic()
-
-    git_before = get_git_status_snapshot(workspace)
-    res = invoke_workbuddy(workspace, task, model, permission_mode, cfg)
-    git_after = get_git_status_snapshot(workspace)
-    changed_files = diff_git_snapshots(git_before, git_after)
-    duration_ms = res.duration_ms or int((time.monotonic() - started) * 1000)
-
-    event_id = uuid.uuid4().hex[:16]
     sid = current_session_id()
-    deducted, deduct_source = _deduct_ledger_for_result(
-        ledger, "workbuddy", res, event_id=event_id, session_id=sid
-    )
-    recorder.record(
-        tool="execute_with_workbuddy",
-        engine="workbuddy",
-        tier="direct",
-        ok=res.ok,
-        duration_ms=duration_ms,
-        fallback_count=0,
-        reason=res.reason,
-        output_chars=len(res.output) if res.ok else 0,
-        workspace=str(workspace),
-        model=res.model,
-        task_summary=task,
-        changed_files=changed_files,
-        usage=res.usage,
-        event_id=event_id,
-        session_id=sid,
-        deducted_credits=deducted,
-        deduct_source=deduct_source,
-    )
+    effective_wait = cfg.mcp_soft_wait_sec if wait_sec is None else wait_sec
 
-    if not res.ok:
-        return f"[execute_with_workbuddy 失败]\n{res.output}"
+    def _run() -> str:
+        recorder = StatsRecorder(cfg.stats_path)
+        ledger = QuotaLedger(cfg.quota_path)
+        started = time.monotonic()
 
-    receipt = format_receipt_banner(
-        "WorkBuddy CLI",
-        res.model,
-        duration_ms,
-        res.usage,
-        changed_files=changed_files,
-    )
+        git_before = get_git_status_snapshot(workspace)
+        res = invoke_workbuddy(workspace, task, model, permission_mode, cfg)
+        git_after = get_git_status_snapshot(workspace)
+        changed_files = diff_git_snapshots(git_before, git_after)
+        duration_ms = res.duration_ms or int((time.monotonic() - started) * 1000)
 
-    if write_handoff:
-        saved_path = update_handoff_section(
-            workspace,
-            3,
-            f"{receipt}\n\n**执行引擎**: WorkBuddy CLI (`codebuddy`)\n\n{res.output}",
-            append=append,
-            handoff_path=handoff_path,
-            default_rel=cfg.handoff_path,
+        event_id = uuid.uuid4().hex[:16]
+        deducted, deduct_source = _deduct_ledger_for_result(
+            ledger, "workbuddy", res, event_id=event_id, session_id=sid
         )
-        return f"{receipt}\n[execute_with_workbuddy 成功 | 已写入 {saved_path} 模块三]\n\n{res.output}"
-    return f"{receipt}\n[execute_with_workbuddy 成功]\n\n{res.output}"
+        recorder.record(
+            tool="execute_with_workbuddy",
+            engine="workbuddy",
+            tier="direct",
+            ok=res.ok,
+            duration_ms=duration_ms,
+            fallback_count=0,
+            reason=res.reason,
+            output_chars=len(res.output) if res.ok else 0,
+            workspace=str(workspace),
+            model=res.model,
+            task_summary=task,
+            changed_files=changed_files,
+            usage=res.usage,
+            event_id=event_id,
+            session_id=sid,
+            deducted_credits=deducted,
+            deduct_source=deduct_source,
+        )
+
+        if not res.ok:
+            return f"[execute_with_workbuddy 失败]\n{res.output}"
+
+        receipt = format_receipt_banner(
+            "WorkBuddy CLI",
+            res.model,
+            duration_ms,
+            res.usage,
+            changed_files=changed_files,
+        )
+
+        if write_handoff:
+            saved_path = update_handoff_section(
+                workspace,
+                3,
+                f"{receipt}\n\n**执行引擎**: WorkBuddy CLI (`codebuddy`)\n\n{res.output}",
+                append=append,
+                handoff_path=handoff_path,
+                default_rel=cfg.handoff_path,
+            )
+            return f"{receipt}\n[execute_with_workbuddy 成功 | 已写入 {saved_path} 模块三]\n\n{res.output}"
+        return f"{receipt}\n[execute_with_workbuddy 成功]\n\n{res.output}"
+
+    _, text, _ = _JOB_MANAGER.submit_and_wait(
+        tool="execute_with_workbuddy",
+        engine_hint="workbuddy",
+        workspace=str(workspace),
+        task_summary=task,
+        fn=_run,
+        wait_sec=effective_wait,
+    )
+    return text
 
 
 @mcp.tool()
@@ -449,73 +494,100 @@ def execute_with_qoder(
     workload: str = "auto",
     difficulty: str = "normal",
     preferred_engine: str = "",
+    wait_sec: float | None = None,
 ) -> str:
     """按工作量/难度与剩余额度智能调度接力链执行编码任务，含脏工作区熔断与协作回执。"""
     workspace = validate_workspace(workspace_dir)
     cfg = load_config(workspace)
-    recorder = StatsRecorder(cfg.stats_path)
-    started = time.monotonic()
-
-    relay = run_relay_execution(
-        workspace=workspace,
-        task=task,
-        cfg=cfg,
-        primary_model=model,
-        write_handoff=write_handoff,
-        append=append,
-        handoff_path=handoff_path,
-        context_files=context_files,
-        allow_dirty_fallback=allow_dirty_fallback,
-        workload=workload,
-        difficulty=difficulty,
-        preferred_engine=preferred_engine,
-    )
-    duration_ms = relay.duration_ms or int((time.monotonic() - started) * 1000)
     sid = current_session_id()
+    effective_wait = cfg.mcp_soft_wait_sec if wait_sec is None else wait_sec
+    engine_hint = preferred_engine.strip() or f"relay({workload}/{difficulty})"
 
-    for attempt in relay.attempts:
+    def _run() -> str:
+        recorder = StatsRecorder(cfg.stats_path)
+        started = time.monotonic()
+
+        relay = run_relay_execution(
+            workspace=workspace,
+            task=task,
+            cfg=cfg,
+            primary_model=model,
+            write_handoff=write_handoff,
+            append=append,
+            handoff_path=handoff_path,
+            context_files=context_files,
+            allow_dirty_fallback=allow_dirty_fallback,
+            workload=workload,
+            difficulty=difficulty,
+            preferred_engine=preferred_engine,
+        )
+        duration_ms = relay.duration_ms or int((time.monotonic() - started) * 1000)
+
+        for attempt in relay.attempts:
+            recorder.record(
+                tool="execute_with_qoder",
+                engine=str(attempt.get("engine", "")),
+                tier=str(attempt.get("tier", "")),
+                ok=bool(attempt.get("ok")),
+                duration_ms=int(attempt.get("duration_ms", 0) or 0),
+                fallback_count=int(attempt.get("fallback_count", 0) or 0),
+                reason=str(attempt.get("reason", "")),
+                output_chars=0,
+                workspace=str(workspace),
+                model=str(attempt.get("model", "")),
+                task_summary=task,
+                changed_files=attempt.get("changed_files") or [],
+                usage=attempt.get("usage"),
+                event_id=str(attempt.get("event_id", "")),
+                session_id=sid,
+                deducted_credits=float(attempt.get("deducted_credits", 0.0) or 0.0),
+                deduct_source=str(attempt.get("deduct_source", "none")),
+                is_relay_attempt=True,
+            )
+
         recorder.record(
             tool="execute_with_qoder",
-            engine=str(attempt.get("engine", "")),
-            tier=str(attempt.get("tier", "")),
-            ok=bool(attempt.get("ok")),
-            duration_ms=int(attempt.get("duration_ms", 0) or 0),
-            fallback_count=int(attempt.get("fallback_count", 0) or 0),
-            reason=str(attempt.get("reason", "")),
-            output_chars=0,
+            engine=relay.engine,
+            tier=relay.tier,
+            ok=relay.ok,
+            duration_ms=duration_ms,
+            fallback_count=relay.fallback_count,
+            reason=relay.reason,
+            output_chars=relay.output_chars,
             workspace=str(workspace),
-            model=str(attempt.get("model", "")),
+            model=relay.model,
             task_summary=task,
-            changed_files=attempt.get("changed_files") or [],
-            usage=attempt.get("usage"),
-            event_id=str(attempt.get("event_id", "")),
+            changed_files=relay.changed_files,
+            usage=relay.usage,
+            fallback_trace=relay.fallback_trace,
+            event_id=relay.event_id,
             session_id=sid,
-            deducted_credits=float(attempt.get("deducted_credits", 0.0) or 0.0),
-            deduct_source=str(attempt.get("deduct_source", "none")),
-            is_relay_attempt=True,
+            deducted_credits=relay.deducted_credits,
+            deduct_source=relay.deduct_source,
         )
+        return relay.message
 
-    recorder.record(
+    _, text, _ = _JOB_MANAGER.submit_and_wait(
         tool="execute_with_qoder",
-        engine=relay.engine,
-        tier=relay.tier,
-        ok=relay.ok,
-        duration_ms=duration_ms,
-        fallback_count=relay.fallback_count,
-        reason=relay.reason,
-        output_chars=relay.output_chars,
+        engine_hint=engine_hint,
         workspace=str(workspace),
-        model=relay.model,
         task_summary=task,
-        changed_files=relay.changed_files,
-        usage=relay.usage,
-        fallback_trace=relay.fallback_trace,
-        event_id=relay.event_id,
-        session_id=sid,
-        deducted_credits=relay.deducted_credits,
-        deduct_source=relay.deduct_source,
+        fn=_run,
+        wait_sec=effective_wait,
     )
-    return relay.message
+    return text
+
+
+@mcp.tool()
+def wait_bridge_job(job_id: str, wait_sec: float = 120.0) -> str:
+    """继续等待由后台接管的桥接任务（防宿主 MCP 180 秒超时中断后主大脑重复返工）。"""
+    return _JOB_MANAGER.wait_for_job(job_id=job_id, wait_sec=wait_sec)
+
+
+@mcp.tool()
+def list_bridge_jobs() -> str:
+    """查询当前 MCP 进程内正在运行或近期完成的后台桥接任务列表。"""
+    return json.dumps({"jobs": _JOB_MANAGER.list_jobs()}, ensure_ascii=False, indent=2)
 
 
 @mcp.tool(
@@ -544,7 +616,7 @@ def manage_quota_budget(
     note: str = "",
     amount: float | None = None,
 ) -> str:
-    """查询、校准、补记或跨会话对账各 CLI 账户池积分（`status` / `set` / `deduct` / `reconcile`）。"""
+    """查询、校准、补记、解除熔断或跨会话对账各 CLI 账户池积分（`status` / `set` / `deduct` / `unlock` / `reconcile`）。"""
     cfg = load_config()
     ledger = QuotaLedger(cfg.quota_path)
     recorder = StatsRecorder(cfg.stats_path)
@@ -555,6 +627,22 @@ def manage_quota_budget(
         snap = ledger.snapshot()
         snap["reconcile_info"] = reconcile_info
         return json.dumps(snap, ensure_ascii=False, indent=2)
+
+    if act == "unlock":
+        if not engine.strip():
+            return json.dumps(
+                {"ok": False, "error": "action='unlock' 时必须提供 engine"},
+                ensure_ascii=False,
+                indent=2,
+            )
+        updated = ledger.clear_exhausted(engine)
+        if updated is None:
+            return json.dumps(
+                {"ok": False, "error": f"账户池 `{engine}` 尚未登记"},
+                ensure_ascii=False,
+                indent=2,
+            )
+        return json.dumps({"ok": True, "updated": updated}, ensure_ascii=False, indent=2)
 
     if act == "reconcile":
         reconcile_info = ledger.reconcile_from_stats(cfg.stats_path)
@@ -625,7 +713,7 @@ def manage_quota_budget(
         )
 
     return json.dumps(
-        {"ok": False, "error": f"不支持的 action: {action}，请使用 'status'、'set'、'deduct' 或 'reconcile'"},
+        {"ok": False, "error": f"不支持的 action: {action}，请使用 'status'、'set'、'deduct'、'unlock' 或 'reconcile'"},
         ensure_ascii=False,
         indent=2,
     )
@@ -868,6 +956,24 @@ def app_delete_custom_engine(name: str) -> mcp_types.CallToolResult:
 
     state = _build_dashboard_state()
     return _app_result("ok", {"ok": True, "result": result, "state": state})
+
+
+@mcp.tool(meta=_APP_ONLY_META)
+def app_unlock_pool(engine: str) -> mcp_types.CallToolResult:
+    """App-only tool: clear temporarily_exhausted lock for an account pool from the dashboard UI."""
+    if not engine.strip():
+        return _app_result("engine 不能为空", {"ok": False, "error": "engine 不能为空"}, is_error=True)
+    cfg = load_config()
+    ledger = QuotaLedger(cfg.quota_path)
+    updated = ledger.clear_exhausted(engine)
+    if updated is None:
+        return _app_result(
+            f"账户池 `{engine}` 尚未登记",
+            {"ok": False, "error": f"账户池 `{engine}` 尚未登记"},
+            is_error=True,
+        )
+    state = _build_dashboard_state()
+    return _app_result("ok", {"ok": True, "updated": updated, "state": state})
 
 
 def main() -> None:

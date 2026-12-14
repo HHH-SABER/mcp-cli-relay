@@ -28,7 +28,8 @@ from .quota import QuotaLedger
 from .runner import (
     diff_git_snapshots,
     get_git_status_snapshot,
-    looks_like_auth_or_quota_error,
+    looks_like_auth_error,
+    looks_like_quota_exhausted,
     run_cli_subprocess,
     truncate_output,
 )
@@ -206,11 +207,24 @@ def _build_scan_prompt(task: str) -> str:
     """Build the shared read-only codebase/document scan prompt."""
     return (
         "你是代码库与长文档前端初筛助手（只读检索，不要修改任何代码或文件）。\n"
+        "严禁遍历 `build/`、`.dart_tool/`、`node_modules/`、`.git/`、`target/`、`dist/`、`__pycache__/` 等构建与缓存目录；"
+        "优先定向定位核心文件，控制扫描范围避免超时。\n"
         "请基于当前工作区完成以下初筛任务，并严格输出：\n"
         "1. 精确文件路径与关键行号（如 `path/to/file.py:12-48`）；\n"
         "2. 300 字以内的核心逻辑摘要与结构结论。\n\n"
         f"任务描述：\n{task.strip()}"
     )
+
+
+def _classify_failure_reason(code: int, stdout: str, stderr: str) -> str:
+    """Classify non-zero CLI exit; timeouts never fall through to quota-exhaustion detection."""
+    if code == -1:
+        return "timeout"
+    if looks_like_quota_exhausted(stdout, stderr):
+        return "quota_exhausted"
+    if looks_like_auth_error(stdout, stderr):
+        return "auth_error"
+    return f"exit_{code}"
 
 
 @dataclass(frozen=True)
@@ -296,7 +310,7 @@ def invoke_doubao(
         return EngineInvocationResult(
             ok=False,
             output=f"豆包 CLI 执行失败（退出码 {code}）: {truncate_output(detail, 4000)}",
-            reason="auth_or_quota" if looks_like_auth_or_quota_error(stdout, stderr) else f"exit_{code}",
+            reason=_classify_failure_reason(code, stdout, stderr),
             engine="doubao",
             model=selected_model,
             usage=partial_usage,
@@ -364,7 +378,7 @@ def invoke_doubao_code(
 
     if not ok:
         detail = stderr or stdout or f"退出码 {code}"
-        reason = "auth_or_quota" if looks_like_auth_or_quota_error(stdout, stderr) else f"exit_{code}"
+        reason = _classify_failure_reason(code, stdout, stderr)
         partial_usage = _parse_partial_usage(stdout, "doubao_code", selected_model, cfg)
         return EngineInvocationResult(
             ok=False,
@@ -475,7 +489,7 @@ def invoke_qoder(
 
     if not ok:
         detail = stderr or stdout or f"退出码 {code}"
-        reason = "auth_or_quota" if looks_like_auth_or_quota_error(stdout, stderr) else f"exit_{code}"
+        reason = _classify_failure_reason(code, stdout, stderr)
         partial_usage = _parse_partial_usage(stdout, "qoder", selected_model, cfg)
         return EngineInvocationResult(
             ok=False,
@@ -546,7 +560,7 @@ def invoke_workbuddy(
 
     if not ok:
         detail = stderr or stdout or f"退出码 {code}"
-        reason = "auth_or_quota" if looks_like_auth_or_quota_error(stdout, stderr) else f"exit_{code}"
+        reason = _classify_failure_reason(code, stdout, stderr)
         partial_usage = _parse_partial_usage(stdout, "workbuddy", selected_model, cfg)
         return EngineInvocationResult(
             ok=False,
@@ -637,7 +651,7 @@ def invoke_custom_engine(
 
     if not ok:
         detail = stderr or stdout or f"退出码 {code}"
-        reason = "auth_or_quota" if looks_like_auth_or_quota_error(stdout, stderr) else f"exit_{code}"
+        reason = _classify_failure_reason(code, stdout, stderr)
         partial_usage = _parse_partial_usage(stdout, name, selected_model, cfg)
         return EngineInvocationResult(
             ok=False,
@@ -888,8 +902,10 @@ def _deduct_ledger_for_result(
     session_id: str = "",
 ) -> tuple[float, str]:
     """Deduct spent credits from the quota ledger for succeeded, failed, or timed-out calls."""
-    if not res.ok and res.reason == "auth_or_quota":
-        ledger.mark_exhausted(engine)
+    if not res.ok and res.reason in ("quota_exhausted", "auth_or_quota"):
+        ledger.mark_exhausted(engine, reason=res.reason)
+        return 0.0, "none"
+    if not res.ok and res.reason == "auth_error":
         return 0.0, "none"
 
     learned = ledger.get_learned_rates(engine)
@@ -1171,7 +1187,11 @@ def run_relay_execution(
 
         fallback_notes.append(f"{tier_label} ({display_name}) 降级原因: {res.output}")
 
-        if git_diff and res.reason not in ("missing_cli", "auth_or_quota") and not allow_dirty_fallback:
+        if (
+            git_diff
+            and res.reason not in ("missing_cli", "auth_or_quota", "auth_error", "quota_exhausted")
+            and not allow_dirty_fallback
+        ):
             trace = "\n".join(f"- {n}" for n in fallback_notes)
             dirty_list = "\n".join(f"  - `{line}`" for line in git_diff)
             msg = (

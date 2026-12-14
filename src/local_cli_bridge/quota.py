@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -36,6 +36,7 @@ _STATUS_LABELS: dict[str, str] = {
 _MAX_APPLIED_EVENT_IDS = 500
 _MAX_SESSIONS_TRACKED = 200
 _MAX_CALIBRATION_HISTORY = 10
+DEFAULT_EXHAUSTED_COOLDOWN_MINUTES = 30
 
 
 def default_quota_path() -> Path:
@@ -135,9 +136,15 @@ def _quota_file_lock(quota_path: Path, timeout_sec: float = 5.0) -> Iterator[Non
 def _compute_status(entry: dict[str, Any] | None) -> str:
     if not isinstance(entry, dict) or entry.get("remaining") is None:
         return "untracked"
-    if entry.get("temporarily_exhausted"):
-        return "exhausted"
     remaining = float(entry["remaining"])
+    if entry.get("temporarily_exhausted"):
+        exhausted_until = _parse_iso_ts(entry.get("exhausted_until"))
+        if exhausted_until is None or remaining <= 0 or datetime.now(timezone.utc) >= exhausted_until:
+            if exhausted_until is None or remaining <= 0:
+                return "exhausted"
+            # Cooldown expired while balance remains > 0; fall through to balance health check.
+        else:
+            return "exhausted"
     if remaining <= 0:
         return "exhausted"
     critical = float(entry.get("critical_threshold", 0.0) or 0.0)
@@ -224,6 +231,10 @@ def _apply_deduction_to_entry(
     entry["updated_at"] = datetime.now(timezone.utc).isoformat()
     if new_remaining <= 0:
         entry["temporarily_exhausted"] = True
+    else:
+        entry["temporarily_exhausted"] = False
+        entry["exhausted_until"] = None
+        entry["exhausted_reason"] = ""
 
     by_source = entry.get("deducted_by_source")
     if not isinstance(by_source, dict):
@@ -352,6 +363,8 @@ class QuotaLedger:
                 "learned_rates": learned_rates,
                 "calibration_history": history,
                 "temporarily_exhausted": False,
+                "exhausted_until": None,
+                "exhausted_reason": "",
                 "calibrated_at": now_iso,
                 "last_deduct_source": "calibrated",
                 "note": resolved_note,
@@ -400,8 +413,13 @@ class QuotaLedger:
                 self._save(data)
             return {**entry, "pool": pool, "status": _compute_status(entry)}
 
-    def mark_exhausted(self, engine: str) -> dict[str, Any] | None:
-        """Mark a pool as temporarily exhausted after an auth/quota error."""
+    def mark_exhausted(
+        self,
+        engine: str,
+        cooldown_minutes: int = DEFAULT_EXHAUSTED_COOLDOWN_MINUTES,
+        reason: str = "quota_exhausted",
+    ) -> dict[str, Any] | None:
+        """Mark a pool as temporarily exhausted with an automatic cooldown expiry."""
         pool = account_pool_for_engine(engine)
         if not pool:
             return None
@@ -417,9 +435,34 @@ class QuotaLedger:
                     "low_threshold": default_low,
                     "critical_threshold": default_crit,
                     "spent_since_calibration": 0.0,
-                    "note": "auto-marked on auth/quota error",
+                    "note": "auto-marked on quota error",
                 }
+            now = datetime.now(timezone.utc)
+            until = now + timedelta(minutes=max(1, int(cooldown_minutes)))
             entry["temporarily_exhausted"] = True
+            entry["exhausted_at"] = now.isoformat()
+            entry["exhausted_until"] = until.isoformat()
+            entry["exhausted_reason"] = (reason or "quota_exhausted").strip()
+            entry["updated_at"] = now.isoformat()
+            pools[pool] = entry
+            self._save(data)
+            return {**entry, "pool": pool, "status": _compute_status(entry)}
+
+    def clear_exhausted(self, engine: str) -> dict[str, Any] | None:
+        """Explicitly clear `temporarily_exhausted` lock for a tracked account pool."""
+        pool = account_pool_for_engine(engine)
+        if not pool:
+            return None
+
+        with _quota_file_lock(self.quota_path):
+            data = self._load()
+            pools = data["pools"]
+            entry = pools.get(pool)
+            if not isinstance(entry, dict):
+                return None
+            entry["temporarily_exhausted"] = False
+            entry["exhausted_until"] = None
+            entry["exhausted_reason"] = ""
             entry["updated_at"] = datetime.now(timezone.utc).isoformat()
             pools[pool] = entry
             self._save(data)

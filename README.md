@@ -124,8 +124,9 @@ bash ./scripts/install-plugin.sh
 | `execute_with_doubao` | 显式调用豆包编码模式（默认 `DeepSeek V4.1 Flash --effort max`）执行大工程量施工 | `effort`, `append`, `handoff_path` |
 | `execute_with_workbuddy` | 显式调用 WorkBuddy (`codebuddy`, 默认 `glm-5.3-flash`) 执行中小工作量任务 | `append: bool = False`, `handoff_path: str = ""` |
 | `execute_with_qoder` | 按工作量/难度与剩余额度智能调度接力链执行编码任务，含脏工作区熔断 | `workload`, `difficulty`, `preferred_engine`, `context_files`, `allow_dirty_fallback` |
-| `manage_quota_budget` | 查询、校准、补记外部消耗或跨会话对账各 CLI 账户池积分（支持内嵌交互面板） | `action` (`status`/`set`/`deduct`/`reconcile`), `engine`, `remaining`, `amount` |
+| `manage_quota_budget` | 查询、校准、补记外部消耗、解除熔断或跨会话对账各 CLI 账户池积分（支持内嵌交互面板） | `action` (`status`/`set`/`deduct`/`unlock`/`reconcile`), `engine`, `remaining`, `amount` |
 | `get_bridge_stats` | 汇总跨会话调用次数、引擎分布、Tokens、记扣及剩余额度；`format="markdown"` 输出战报 | `limit`, `workspace_dir`, `since_minutes`, `since_calibration`, `format` |
+| `wait_bridge_job` / `list_bridge_jobs` | 续等超过 120s 软等待转为后台执行的任务，彻底避免宿主 MCP 180s 超时断连与返工 | `job_id`, `wait_sec` |
 | `open_relay_dashboard` | 打开原生交互式「多模型控制台」MCP App（`aux_pane` + `global` 双入口） | `tab` (`overview`/`stats`/`routing`/`health`), `workspace_dir` |
 
 ---
