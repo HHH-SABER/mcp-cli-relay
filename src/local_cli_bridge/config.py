@@ -30,6 +30,10 @@ DEFAULT_QODER_MODEL = "MiniMax-M4"
 DEFAULT_WORKBUDDY_MODEL = "glm-5.3-flash"
 DEFAULT_WORKBUDDY_PERMISSION_MODE = "acceptEdits"
 DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-4-hydrogen"
+DEFAULT_LOCAL_LLM_BASE_URL = "http://127.0.0.1:11434/v1"
+DEFAULT_LOCAL_LLM_MODEL = ""
+DEFAULT_LOCAL_LLM_SCAN_MODEL = ""
+DEFAULT_LOCAL_LLM_TIMEOUT_SEC = 180
 DEFAULT_SCAN_ENGINE = "doubao"
 DEFAULT_RELAY_CHAIN: tuple[str, ...] = ("doubao_code", "workbuddy", "qoder", "gemini_api")
 DEFAULT_HANDOFF_REL_PATH = "HANDOFF.md"
@@ -37,11 +41,13 @@ DEFAULT_CREDIT_MULTIPLIERS: dict[str, float] = {
     "doubao": 0.01,
     "doubao_code": 0.05,
     "person-deepseek-v4-1-flash-261017": 0.01,
+    "person-deepseek-v4-1-flash-261214": 0.01,
     "qoder": 0.16,
     "MiniMax-M4": 0.16,
     "workbuddy": 0.1,
     "glm-5.3-flash": 0.08,
     "glm-5.3": 0.25,
+    "local_llm": 0.0,
     "gemini_api": 1.0,
 }
 
@@ -126,6 +132,11 @@ class BridgeConfig:
     workbuddy_no_session_persistence: bool = True
     gemini_api_key: str = ""
     gemini_fallback_model: str = DEFAULT_GEMINI_FALLBACK_MODEL
+    local_llm_base_url: str = DEFAULT_LOCAL_LLM_BASE_URL
+    local_llm_model: str = DEFAULT_LOCAL_LLM_MODEL
+    local_llm_scan_model: str = DEFAULT_LOCAL_LLM_SCAN_MODEL
+    local_llm_api_key: str = ""
+    local_llm_timeout_sec: int = DEFAULT_LOCAL_LLM_TIMEOUT_SEC
     scan_engine: str = DEFAULT_SCAN_ENGINE
     relay_chain: tuple[str, ...] = DEFAULT_RELAY_CHAIN
     handoff_path: str = DEFAULT_HANDOFF_REL_PATH
@@ -336,6 +347,28 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
         str(file_data.get("gemini_fallback_model", DEFAULT_GEMINI_FALLBACK_MODEL)),
     ).strip() or DEFAULT_GEMINI_FALLBACK_MODEL
 
+    local_llm_base_url = os.environ.get(
+        "LOCAL_LLM_BASE_URL",
+        str(file_data.get("local_llm_base_url", DEFAULT_LOCAL_LLM_BASE_URL)),
+    ).strip() or DEFAULT_LOCAL_LLM_BASE_URL
+    local_llm_model = os.environ.get(
+        "LOCAL_LLM_MODEL",
+        str(file_data.get("local_llm_model", DEFAULT_LOCAL_LLM_MODEL)),
+    ).strip()
+    local_llm_scan_model = os.environ.get(
+        "LOCAL_LLM_SCAN_MODEL",
+        str(file_data.get("local_llm_scan_model", DEFAULT_LOCAL_LLM_SCAN_MODEL)),
+    ).strip()
+    local_llm_api_key = os.environ.get(
+        "LOCAL_LLM_API_KEY",
+        str(file_data.get("local_llm_api_key", "")),
+    ).strip()
+    local_llm_timeout = _parse_int(
+        os.environ.get("LOCAL_LLM_TIMEOUT_SEC", file_data.get("local_llm_timeout_sec")),
+        DEFAULT_LOCAL_LLM_TIMEOUT_SEC,
+        minimum=5,
+    )
+
     scan_engine = os.environ.get(
         "BRIDGE_SCAN_ENGINE",
         str(file_data.get("scan_engine", DEFAULT_SCAN_ENGINE)),
@@ -402,6 +435,11 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
         workbuddy_no_session_persistence=workbuddy_no_persist,
         gemini_api_key=gemini_api_key,
         gemini_fallback_model=gemini_fallback_model,
+        local_llm_base_url=local_llm_base_url,
+        local_llm_model=local_llm_model,
+        local_llm_scan_model=local_llm_scan_model,
+        local_llm_api_key=local_llm_api_key,
+        local_llm_timeout_sec=local_llm_timeout,
         scan_engine=scan_engine,
         relay_chain=relay_chain,
         handoff_path=handoff_path,
@@ -430,8 +468,13 @@ _EDITABLE_STR_CONFIG_KEYS = frozenset(
         "workbuddy_permission_mode",
         "qoder_model",
         "gemini_fallback_model",
+        "local_llm_base_url",
+        "local_llm_model",
+        "local_llm_scan_model",
+        "local_llm_api_key",
     }
 )
+_ALLOW_EMPTY_STR_CONFIG_KEYS = frozenset({"local_llm_model", "local_llm_scan_model"})
 
 
 def _write_json_atomic(config_file: Path, payload: dict[str, Any]) -> None:
@@ -475,8 +518,13 @@ def save_user_config_updates(
         for key in _EDITABLE_STR_CONFIG_KEYS:
             if key in updates and isinstance(updates[key], str):
                 cleaned = updates[key].strip()
-                if cleaned:
+                if cleaned or key in _ALLOW_EMPTY_STR_CONFIG_KEYS:
                     existing[key] = cleaned
+
+        if "local_llm_timeout_sec" in updates and updates["local_llm_timeout_sec"] is not None:
+            existing["local_llm_timeout_sec"] = _parse_int(
+                updates["local_llm_timeout_sec"], DEFAULT_LOCAL_LLM_TIMEOUT_SEC, minimum=5
+            )
 
         if "relay_chain" in updates and isinstance(updates["relay_chain"], (list, tuple)):
             cleaned_chain = [str(item).strip() for item in updates["relay_chain"] if str(item).strip()]
@@ -556,7 +604,7 @@ KNOWN_CLI_PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 
-_RESERVED_ENGINE_IDS = frozenset({"doubao", "doubao_code", "workbuddy", "qoder", "gemini_api"})
+_RESERVED_ENGINE_IDS = frozenset({"doubao", "doubao_code", "workbuddy", "qoder", "local_llm", "gemini_api"})
 _ENGINE_ID_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$")
 
 

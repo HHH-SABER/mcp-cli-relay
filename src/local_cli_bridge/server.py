@@ -28,9 +28,11 @@ from .config import (
 from .engines import (
     _deduct_ledger_for_result,
     invoke_doubao_code,
+    invoke_local_llm,
     invoke_scan_engine,
     invoke_workbuddy,
     probe_cli_health,
+    probe_local_llm,
     run_relay_execution,
     validate_workspace,
 )
@@ -153,6 +155,11 @@ def _build_dashboard_state(
             "workbuddy_permission_mode": cfg.workbuddy_permission_mode,
             "qoder_model": cfg.qoder_model,
             "gemini_fallback_model": cfg.gemini_fallback_model,
+            "local_llm_base_url": cfg.local_llm_base_url,
+            "local_llm_model": cfg.local_llm_model,
+            "local_llm_scan_model": cfg.local_llm_scan_model,
+            "local_llm_timeout_sec": cfg.local_llm_timeout_sec,
+            "local_llm_api_key_configured": bool(cfg.local_llm_api_key.strip()),
             "custom_engines": sorted(cfg.custom_engines.keys()),
             "custom_engines_detail": {
                 k: {
@@ -473,6 +480,90 @@ def execute_with_workbuddy(
     _, text, _ = _JOB_MANAGER.submit_and_wait(
         tool="execute_with_workbuddy",
         engine_hint="workbuddy",
+        workspace=str(workspace),
+        task_summary=task,
+        fn=_run,
+        wait_sec=effective_wait,
+    )
+    return text
+
+
+@mcp.tool()
+def execute_with_local_llm(
+    workspace_dir: str,
+    task: str,
+    model: str = "",
+    write_handoff: bool = True,
+    append: bool = False,
+    handoff_path: str = "",
+    context_files: list[str] | None = None,
+    scan_mode: bool = False,
+    wait_sec: float | None = None,
+) -> str:
+    """显式调用本地 OpenAI 兼容模型（Ollama / LM Studio / llama.cpp / vLLM）生成代码方案或只读摘要，并写入交接单。"""
+    workspace = validate_workspace(workspace_dir)
+    cfg = load_config(workspace)
+    sid = current_session_id()
+    effective_wait = cfg.mcp_soft_wait_sec if wait_sec is None else wait_sec
+
+    def _run() -> str:
+        recorder = StatsRecorder(cfg.stats_path)
+        started = time.monotonic()
+        res = invoke_local_llm(
+            workspace=workspace,
+            task=task,
+            model=model,
+            cfg=cfg,
+            context_files=context_files,
+            handoff_path=handoff_path,
+            scan_mode=scan_mode,
+        )
+        duration_ms = res.duration_ms or int((time.monotonic() - started) * 1000)
+        event_id = uuid.uuid4().hex[:16]
+        recorder.record(
+            tool="execute_with_local_llm",
+            engine="local_llm",
+            tier="scan" if scan_mode else "direct",
+            ok=res.ok,
+            duration_ms=duration_ms,
+            fallback_count=0,
+            reason=res.reason,
+            output_chars=len(res.output) if res.ok else 0,
+            workspace=str(workspace),
+            model=res.model,
+            task_summary=task,
+            changed_files=[],
+            usage=res.usage,
+            event_id=event_id,
+            session_id=sid,
+            deducted_credits=0.0,
+            deduct_source="none",
+        )
+        if not res.ok:
+            return f"[execute_with_local_llm 失败]\n{res.output}"
+        receipt = format_receipt_banner(
+            "本地模型 Local LLM",
+            res.model,
+            duration_ms,
+            res.usage,
+            changed_files=[],
+        )
+        if write_handoff:
+            section = 1 if scan_mode else 3
+            saved_path = update_handoff_section(
+                workspace,
+                section,
+                f"{receipt}\n\n**执行引擎**: 本地模型 (`{res.model}`, `{cfg.local_llm_base_url}`)\n\n{res.output}",
+                append=append,
+                handoff_path=handoff_path,
+                default_rel=cfg.handoff_path,
+            )
+            return f"{receipt}\n[execute_with_local_llm 成功 | 已写入 {saved_path} 模块{section}]\n\n{res.output}"
+        return f"{receipt}\n[execute_with_local_llm 成功]\n\n{res.output}"
+
+    _, text, _ = _JOB_MANAGER.submit_and_wait(
+        tool="execute_with_local_llm",
+        engine_hint="local_llm",
         workspace=str(workspace),
         task_summary=task,
         fn=_run,
@@ -888,6 +979,12 @@ def app_save_bridge_config(
     workbuddy_model: str = "",
     qoder_model: str = "",
     gemini_fallback_model: str = "",
+    local_llm_base_url: str = "",
+    local_llm_model: str | None = None,
+    local_llm_scan_model: str | None = None,
+    local_llm_api_key: str = "",
+    clear_local_llm_api_key: bool = False,
+    local_llm_timeout_sec: int | None = None,
 ) -> mcp_types.CallToolResult:
     """App-only tool: persist global user bridge.config.json preferences from the dashboard UI."""
     updates: dict[str, Any] = {}
@@ -905,10 +1002,30 @@ def app_save_bridge_config(
         updates["qoder_model"] = qoder_model.strip()
     if gemini_fallback_model.strip():
         updates["gemini_fallback_model"] = gemini_fallback_model.strip()
+    if local_llm_base_url.strip():
+        updates["local_llm_base_url"] = local_llm_base_url.strip()
+    if local_llm_model is not None:
+        updates["local_llm_model"] = local_llm_model.strip()
+    if local_llm_scan_model is not None:
+        updates["local_llm_scan_model"] = local_llm_scan_model.strip()
+    if clear_local_llm_api_key:
+        updates["local_llm_api_key"] = ""
+    elif local_llm_api_key.strip():
+        updates["local_llm_api_key"] = local_llm_api_key.strip()
+    if local_llm_timeout_sec is not None:
+        updates["local_llm_timeout_sec"] = local_llm_timeout_sec
 
     saved = save_user_config_updates(updates)
     state = _build_dashboard_state()
     return _app_result("ok", {"ok": True, "saved": saved, "state": state})
+
+
+@mcp.tool(meta=_APP_ONLY_META)
+def app_probe_local_llm(base_url: str = "", api_key: str = "") -> mcp_types.CallToolResult:
+    """App-only tool: probe local OpenAI-compatible LLM endpoint and list available models."""
+    cfg = load_config()
+    probe = probe_local_llm(cfg, base_url=base_url, api_key=api_key)
+    return _app_result("ok", {"ok": bool(probe.get("available")), "probe": probe})
 
 
 @mcp.tool(meta=_APP_ONLY_META)

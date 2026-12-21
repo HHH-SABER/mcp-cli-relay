@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import re
 import sys
+import urllib.parse
+import urllib.request
 
 _GREETING_RE = re.compile(
     r"^(你好|您好|hi|hello|hey|谢谢|感谢|thanks|thank you|ok|okay|好的|收到|嗯|行|可以|明白了)[!！。.,，\s]*$",
@@ -117,6 +119,44 @@ def _read_quota_summary() -> str:
     return " | ".join(parts) if parts else "未登记账户池"
 
 
+def _read_local_llm_status() -> str:
+    """Optionally inspect a configured local LLM gateway `/health` endpoint without delaying startup."""
+    base_url = os.environ.get("LOCAL_LLM_BASE_URL", "").strip()
+    if not base_url:
+        cfg_path = Path(
+            os.environ.get("BRIDGE_CONFIG_PATH", "").strip()
+            or (Path.home() / ".local-cli-bridge" / "bridge.config.json")
+        ).expanduser()
+        if cfg_path.is_file():
+            try:
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    base_url = str(data.get("local_llm_base_url") or "").strip()
+            except (OSError, json.JSONDecodeError):
+                pass
+    if not base_url:
+        return ""
+    parts = urllib.parse.urlsplit(base_url.rstrip("/"))
+    if not parts.scheme or not parts.netloc:
+        return ""
+    health_url = f"{parts.scheme}://{parts.netloc}/health"
+    try:
+        with urllib.request.urlopen(health_url, timeout=0.6) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if not isinstance(payload, dict) or "active_backend" not in payload:
+            return ""
+        active = str(payload.get("active_backend") or "").strip()
+        if not active:
+            return "本地模型：冷态（未加载，单次小活优先云端 CLI，批量任务可预热）"
+        last_used = payload.get("last_used_seconds_ago")
+        ago = f"{float(last_used):.0f}s" if isinstance(last_used, (int, float)) else "未知"
+        if isinstance(last_used, (int, float)) and last_used < 10.0:
+            return f"本地模型：忙碌中（{active}，{ago}前刚用，避免抢卡切后端）"
+        return f"本地模型：热态空闲（{active}，空闲 {ago}，可优先调 execute_with_local_llm 零成本复用）"
+    except Exception:
+        return ""
+
+
 def _emit(obj: dict[str, object]) -> None:
     raw_bytes = json.dumps(obj, ensure_ascii=False).encode("utf-8")
     if hasattr(sys.stdout, "buffer"):
@@ -166,8 +206,10 @@ def main() -> None:
         return
 
     quota_line = _read_quota_summary()
+    local_line = _read_local_llm_status()
+    local_part = f"\n{local_line}。" if local_line else ""
     reminder = (
-        f"[mcp-cli-relay 自动协作提醒] 当前可用余量：{quota_line}。\n"
+        f"[mcp-cli-relay 自动协作提醒] 当前可用余量：{quota_line}。{local_part}\n"
         "路由规则：需读 ≥2 个源码文件或摸底目录时，先调 `scan_with_doubao`"
         "（排除 build/.dart_tool/node_modules）；修改 1~3 个文件或 ≥10 行代码逻辑时，"
         "默认派 `execute_with_workbuddy`（中小活）或 `execute_with_doubao`（大活/批量），"

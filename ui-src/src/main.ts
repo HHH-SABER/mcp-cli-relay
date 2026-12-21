@@ -80,6 +80,26 @@ interface DiscoveredCli {
   configured: boolean;
 }
 
+interface LocalLlmModelDetail {
+  id: string;
+  context_length?: number | null;
+  description?: string;
+  loaded?: boolean | null;
+}
+
+interface LocalLlmProbeResult {
+  available: boolean;
+  base_url?: string;
+  endpoint?: string;
+  configured_model?: string;
+  configured_scan_model?: string;
+  models?: string[];
+  model_details?: LocalLlmModelDetail[];
+  available_models_count?: number;
+  configured_model_available?: boolean | null;
+  error?: string;
+}
+
 interface DashboardState {
   version: string;
   initial_tab?: string;
@@ -118,6 +138,11 @@ interface DashboardState {
     workbuddy_permission_mode: string;
     qoder_model: string;
     gemini_fallback_model: string;
+    local_llm_base_url?: string;
+    local_llm_model?: string;
+    local_llm_scan_model?: string;
+    local_llm_timeout_sec?: number;
+    local_llm_api_key_configured?: boolean;
     custom_engines: string[];
   };
 }
@@ -127,10 +152,11 @@ const POOL_TITLES: Record<string, string> = {
   doubao_code: "豆包编码 Doubao Code",
   workbuddy: "WorkBuddy (CodeBuddy)",
   qoder: "Qoder",
+  local_llm: "本地模型 Local LLM",
   gemini_api: "Gemini API 兜底",
 };
 
-const app = new App({ name: "mcp-cli-relay", version: "0.6.0" }, {});
+const app = new App({ name: "mcp-cli-relay", version: "0.8.0" }, {});
 
 let state: DashboardState | null = null;
 let healthData: Record<string, unknown> | null = null;
@@ -143,6 +169,9 @@ let statsSearch = "";
 let statsRange: "calibration" | "60m" | "all" = "calibration";
 let draftConfig: DashboardState["config"] | null = null;
 let showAddCliForm = false;
+let showAddPoolForm = false;
+let localLlmProbe: LocalLlmProbeResult | null = null;
+let localLlmKeyDraft = "";
 
 function esc(raw: unknown): string {
   return String(raw ?? "")
@@ -265,14 +294,77 @@ function renderOverview(): string {
   if (!state) return "";
   const pools = Object.entries(state.quota.pools || {});
   const cross = state.cross_session;
+  const st = state.stats || { sessions_count: 0, total_calls: 0, total_deducted_credits: 0 };
 
-  const crossBanner = `
+  const crossBanner = pools.length
+    ? `
     <div class="banner">
       <strong>跨会话累计（自上次校准以来）</strong>：覆盖
       <span class="num"><strong>${cross.sessions_count}</strong></span> 个会话 ·
       共 <span class="num"><strong>${cross.total_calls}</strong></span> 次调用 ·
       累计入账记扣 <span class="num"><strong>${fmtNum(cross.total_deducted_credits)}</strong></span>
     </div>
+  `
+    : `
+    <div class="banner">
+      <strong>尚未校准账户池</strong>：当前已记录
+      <span class="num"><strong>${st.sessions_count || 0}</strong></span> 个会话 ·
+      共 <span class="num"><strong>${st.total_calls || 0}</strong></span> 次外部调用 ·
+      累计记扣 <span class="num"><strong>${fmtNum(st.total_deducted_credits || 0)}</strong></span>
+      <span class="muted">（可点上方「跨会话战报」查看明细，或在下方直接登记余额）</span>
+    </div>
+  `;
+
+  const knownPools = ["doubao", "workbuddy", "qoder", "gemini_api", ...(state.config?.custom_engines || [])].filter(
+    (v, idx, arr) => arr.indexOf(v) === idx
+  );
+  const addPoolBar = `
+    <div style="display:flex;justify-content:flex-end;margin-bottom:10px;">
+      <button class="btn sm ${showAddPoolForm ? "" : "primary"}" type="button" data-action="toggle-add-pool">${showAddPoolForm ? "收起添加表单" : "+ 添加 / 校准账户池"}</button>
+    </div>
+    ${
+      showAddPoolForm
+        ? `
+      <div class="card" style="margin-bottom:12px;">
+        <div class="card-head" style="margin-bottom:6px;">
+          <span class="pool-name">手动登记 / 校准账户池</span>
+        </div>
+        <form class="inline-form" data-form="add-pool" style="margin-top:0;padding-top:8px;">
+          <div class="form-row">
+            <div class="field">
+              <label>账户池 ID（可选或手填）</label>
+              <input name="engine" list="known-pools-list" placeholder="如 doubao / workbuddy / qoder / gemini_api" required />
+              <datalist id="known-pools-list">
+                ${knownPools.map((k) => `<option value="${esc(k)}">${esc(POOL_TITLES[k] || k)}</option>`).join("")}
+              </datalist>
+            </div>
+            <div class="field">
+              <label>当前真实余量</label>
+              <input name="remaining" type="number" step="0.01" min="0" placeholder="例如 500" required />
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label>偏低阈值（可选）</label>
+              <input name="low_threshold" type="number" step="1" min="0" placeholder="留空使用默认" />
+            </div>
+            <div class="field">
+              <label>告急阈值（可选）</label>
+              <input name="critical_threshold" type="number" step="1" min="0" placeholder="留空使用默认" />
+            </div>
+          </div>
+          <div class="field">
+            <label>备注（可选）</label>
+            <input name="note" type="text" placeholder="如：官网手动核对" />
+          </div>
+          <div class="card-actions">
+            <button class="btn primary sm" type="submit" ${busy ? "disabled" : ""}>确认登记 / 校准</button>
+            <button class="btn sm" type="button" data-action="toggle-add-pool">取消</button>
+          </div>
+        </form>
+      </div>`
+        : ""
+    }
   `;
 
   const cardsHtml = pools.length
@@ -361,7 +453,27 @@ function renderOverview(): string {
           `;
         })
         .join("")
-    : `<div class="card muted">暂无已登记账户池，可先通过模型或下方配置校准初始余额。</div>`;
+    : ["doubao", "workbuddy", "qoder", "gemini_api"]
+        .map(
+          (pk) => `
+            <div class="card">
+              <div class="card-head">
+                <span class="pool-name">${esc(POOL_TITLES[pk] || pk)}</span>
+                <span class="pill">待登记</span>
+              </div>
+              <div class="meta-line">填入当前真实剩余积分后即可开启余量预警与智能调度</div>
+              <form class="inline-form" data-form="calibrate" data-pool="${esc(pk)}" style="margin-top:8px;padding-top:8px;">
+                <div class="form-row">
+                  <input name="remaining" type="number" step="0.01" min="0" placeholder="当前真实余额" required />
+                  <input name="note" type="text" placeholder="备注（可选）" />
+                </div>
+                <div class="card-actions">
+                  <button class="btn primary sm" type="submit" ${busy ? "disabled" : ""}>登记并校准</button>
+                </div>
+              </form>
+            </div>`
+        )
+        .join("");
 
   const historyRows: Array<{ pool: string; at: string; expected?: number | null; actual: number; drift?: number | null; note?: string }> = [];
   for (const [poolKey, info] of pools) {
@@ -404,7 +516,7 @@ function renderOverview(): string {
       </div>`
     : "";
 
-  return `${crossBanner}<div class="pool-grid">${cardsHtml}</div>${historyHtml}`;
+  return `${crossBanner}${addPoolBar}<div class="pool-grid">${cardsHtml}</div>${historyHtml}`;
 }
 
 function formatRecordCreditBadge(rec: DashboardRecord): string {
@@ -501,6 +613,7 @@ function renderStats(): string {
         <option value="doubao" ${statsFilterPool === "doubao" ? "selected" : ""}>doubao</option>
         <option value="workbuddy" ${statsFilterPool === "workbuddy" ? "selected" : ""}>workbuddy</option>
         <option value="qoder" ${statsFilterPool === "qoder" ? "selected" : ""}>qoder</option>
+        <option value="local_llm" ${statsFilterPool === "local_llm" ? "selected" : ""}>local_llm</option>
         <option value="gemini_api" ${statsFilterPool === "gemini_api" ? "selected" : ""}>gemini_api</option>
       </select>
       <input type="search" data-filter="search" value="${esc(statsSearch)}" placeholder="搜索任务关键词 / 工作区 / 模型…" />
@@ -519,10 +632,10 @@ function renderStats(): string {
 function renderRouting(): string {
   if (!state || !draftConfig) return "";
   const cfg = draftConfig;
-  const scanOptions = ["doubao", ...cfg.custom_engines.filter((e) => e !== "doubao")];
+  const scanOptions = ["doubao", "local_llm", ...cfg.custom_engines.filter((e) => e !== "doubao" && e !== "local_llm")];
   if (!scanOptions.includes(cfg.scan_engine)) scanOptions.push(cfg.scan_engine);
 
-  const allAddableEngines = ["doubao_code", "workbuddy", "qoder", "gemini_api", ...cfg.custom_engines];
+  const allAddableEngines = ["doubao_code", "workbuddy", "qoder", "local_llm", "gemini_api", ...cfg.custom_engines];
   const notInChain = allAddableEngines.filter((e, idx, arr) => arr.indexOf(e) === idx && !cfg.relay_chain.includes(e));
   const discovered = state.discovered_clis || [];
 
@@ -601,6 +714,91 @@ function renderRouting(): string {
 
       <div class="card-actions">
         <button class="btn primary" data-action="save-config" ${busy ? "disabled" : ""}>保存到全局配置</button>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:12px;">
+      <div class="card-head" style="margin-bottom:10px;">
+        <div>
+          <span class="pool-name">本地模型接入 (OpenAI 兼容接口)</span>
+          <div class="muted">支持 Ollama、LM Studio、llama.cpp、vLLM 或本地网关（零 API 积分消耗，可作扫描引擎或接力节点）</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          ${!cfg.relay_chain.includes("local_llm") ? `<button class="btn sm" type="button" data-action="quick-add-chain" data-id="local_llm">+ 加入接力链</button>` : ""}
+          <button class="btn sm primary" type="button" data-action="probe-local-llm" ${busy ? "disabled" : ""}>探测本地模型</button>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;align-items:center;">
+        <span class="muted">一键预设地址：</span>
+        <button class="btn sm" type="button" data-action="local-preset" data-url="http://127.0.0.1:11434/v1">Ollama (11434)</button>
+        <button class="btn sm" type="button" data-action="local-preset" data-url="http://127.0.0.1:1234/v1">LM Studio (1234)</button>
+        <button class="btn sm" type="button" data-action="local-preset" data-url="http://127.0.0.1:8080/v1">llama.cpp (8080)</button>
+        <button class="btn sm" type="button" data-action="local-preset" data-url="http://127.0.0.1:8000/v1">vLLM (8000)</button>
+        <button class="btn sm" type="button" data-action="local-preset" data-url="http://127.0.0.1:8081/v1">本地网关 (8081)</button>
+      </div>
+
+      <div class="config-grid">
+        <div class="field">
+          <label>本地接口地址 (local_llm_base_url)</label>
+          <input data-cfg="local_llm_base_url" value="${esc(cfg.local_llm_base_url || "http://127.0.0.1:11434/v1")}" placeholder="http://127.0.0.1:11434/v1" />
+        </div>
+        <div class="field">
+          <label>代码/推理模型 (local_llm_model)</label>
+          <input data-cfg="local_llm_model" list="local-llm-models-list" value="${esc(cfg.local_llm_model || "")}" placeholder="留空则自动探测首个在线模型" />
+          <datalist id="local-llm-models-list">
+            ${(localLlmProbe?.models || []).map((m) => `<option value="${esc(m)}"></option>`).join("")}
+          </datalist>
+        </div>
+        <div class="field">
+          <label>只读快扫模型 (local_llm_scan_model)</label>
+          <input data-cfg="local_llm_scan_model" list="local-llm-models-list" value="${esc(cfg.local_llm_scan_model || "")}" placeholder="留空则回退上面模型" />
+        </div>
+        <div class="field">
+          <label>API Key（可选，${cfg.local_llm_api_key_configured ? "已配置，留空保持不变" : "本地免鉴权可留空"}）</label>
+          <input id="local-llm-api-key-input" type="password" value="${esc(localLlmKeyDraft)}" placeholder="${cfg.local_llm_api_key_configured ? "留空保持已存 Key 不变" : "可选 Bearer Token"}" />
+        </div>
+        <div class="field">
+          <label>请求超时秒数 (local_llm_timeout_sec)</label>
+          <input data-cfg="local_llm_timeout_sec" type="number" min="5" step="1" value="${esc(cfg.local_llm_timeout_sec ?? 180)}" />
+        </div>
+      </div>
+
+      ${
+        localLlmProbe
+          ? `
+        <div class="banner" style="margin-top:4px;margin-bottom:10px;">
+          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+            <span class="pill ${localLlmProbe.available ? "ok" : "bad"}">${localLlmProbe.available ? "服务在线" : "未连通"}</span>
+            <span class="mono muted">${esc(localLlmProbe.endpoint || localLlmProbe.base_url || "")}</span>
+            ${localLlmProbe.error ? `<span style="color:var(--bad);font-size:11px;">${esc(localLlmProbe.error)}</span>` : ""}
+          </div>
+          ${
+            (localLlmProbe.models || []).length
+              ? `
+            <div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:8px;align-items:center;">
+              <span class="muted">发现 ${localLlmProbe.models!.length} 个模型（点击填入）：</span>
+              ${localLlmProbe
+                .models!.map((m) => {
+                  const meta = (localLlmProbe?.model_details || []).find((x) => x.id === m);
+                  const tip = meta?.description
+                    ? ` title="${esc(meta.description)}${meta.context_length ? ` (${meta.context_length} ctx)` : ""}"`
+                    : "";
+                  return `<button class="btn sm" type="button" data-action="pick-local-model" data-model="${esc(m)}"${tip}>${esc(m)}${meta?.loaded ? " ●" : ""}</button>`;
+                })
+                .join("")}
+            </div>`
+              : localLlmProbe.available
+                ? `<div class="muted" style="margin-top:6px;">服务已连通但暂无已加载模型（Ollama 可先运行 ollama pull &lt;模型名&gt;）。</div>`
+                : ""
+          }
+        </div>`
+          : ""
+      }
+
+      <div class="card-actions">
+        <button class="btn primary" data-action="save-config" ${busy ? "disabled" : ""}>保存到全局配置</button>
+        ${cfg.local_llm_api_key_configured ? `<button class="btn sm" type="button" data-action="clear-local-key" ${busy ? "disabled" : ""}>清除已存 API Key</button>` : ""}
       </div>
     </div>
 
@@ -698,6 +896,7 @@ function renderRouting(): string {
 
 function renderHealth(): string {
   const clis = (healthData?.clis as Record<string, Record<string, unknown>> | undefined) || null;
+  const localLlm = (healthData?.local_llm as LocalLlmProbeResult | undefined) || null;
   const apiOk = Boolean(healthData?.gemini_api_key_configured);
 
   return `
@@ -734,6 +933,22 @@ function renderHealth(): string {
             `;
           })
           .join("")}
+        ${
+          localLlm
+            ? `
+              <div class="card">
+                <div class="card-head">
+                  <span class="pool-name">本地模型 Local LLM</span>
+                  <span class="pill ${localLlm.available ? "ok" : "bad"}">${localLlm.available ? "在线" : "离线/未启动"}</span>
+                </div>
+                <div class="meta-line mono">${esc(localLlm.base_url || "http://127.0.0.1:11434/v1")}</div>
+                <div class="meta-line">推理模型: <span class="mono">${esc(localLlm.configured_model || "自动探测")}</span> · 快扫: <span class="mono">${esc(localLlm.configured_scan_model || "同推理")}</span></div>
+                <div class="meta-line">可用模型数: ${localLlm.available_models_count ?? 0}</div>
+                ${localLlm.error ? `<div class="meta-line" style="color:var(--bad);">${esc(localLlm.error)}</div>` : ""}
+              </div>
+            `
+            : ""
+        }
       </div>`
     }
   `;
@@ -873,6 +1088,9 @@ document.addEventListener("click", async (ev) => {
       draftConfig.relay_chain = [...draftConfig.relay_chain, eng];
       showToast(`已将 ${eng} 加入接力链草稿，点击“保存到全局配置”即可生效`);
     }
+  } else if (action === "toggle-add-pool") {
+    showAddPoolForm = !showAddPoolForm;
+    render();
   } else if (action === "toggle-add-cli") {
     showAddCliForm = !showAddCliForm;
     render();
@@ -938,24 +1156,89 @@ document.addEventListener("click", async (ev) => {
       busy = false;
       render();
     }
-  } else if (action === "save-config" && draftConfig) {
+  } else if (action === "local-preset" && draftConfig) {
+    const url = target.getAttribute("data-url") || "";
+    if (url) {
+      draftConfig.local_llm_base_url = url;
+      render();
+    }
+  } else if (action === "pick-local-model" && draftConfig) {
+    const model = target.getAttribute("data-model") || "";
+    if (model) {
+      draftConfig.local_llm_model = model;
+      showToast(`已选择本地模型：${model}（点击“保存到全局配置”生效）`);
+    }
+  } else if (action === "probe-local-llm" && draftConfig) {
+    if (busy) return;
+    busy = true;
+    render();
+    try {
+      const res = await app.callServerTool({
+        name: "app_probe_local_llm",
+        arguments: { base_url: draftConfig.local_llm_base_url || "", api_key: localLlmKeyDraft || "" },
+      });
+      const payload = extractPayload(res) as { probe?: LocalLlmProbeResult } | null;
+      if (payload?.probe) {
+        localLlmProbe = payload.probe;
+        showToast(
+          payload.probe.available
+            ? `本地模型服务在线，发现 ${payload.probe.available_models_count || 0} 个模型`
+            : `本地模型未连通：${payload.probe.error || "请检查地址和服务状态"}`,
+          !payload.probe.available
+        );
+      }
+    } catch (err) {
+      showToast(`探测失败: ${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      busy = false;
+      render();
+    }
+  } else if (action === "clear-local-key" && draftConfig) {
     if (busy) return;
     busy = true;
     render();
     try {
       const res = await app.callServerTool({
         name: "app_save_bridge_config",
-        arguments: {
-          scan_engine: draftConfig.scan_engine,
-          relay_chain: draftConfig.relay_chain,
-          doubao_model: draftConfig.doubao_model,
-          doubao_code_effort: draftConfig.doubao_code_effort,
-          workbuddy_model: draftConfig.workbuddy_model,
-          qoder_model: draftConfig.qoder_model,
-          gemini_fallback_model: draftConfig.gemini_fallback_model,
-        },
+        arguments: { clear_local_llm_api_key: true },
+      });
+      const payload = extractPayload(res) as { state?: DashboardState } | null;
+      localLlmKeyDraft = "";
+      if (payload?.state) applyState(payload.state);
+      showToast("已清除本地模型 API Key");
+    } catch (err) {
+      showToast(`清除失败: ${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      busy = false;
+      render();
+    }
+  } else if (action === "save-config" && draftConfig) {
+    if (busy) return;
+    busy = true;
+    render();
+    try {
+      const args: Record<string, unknown> = {
+        scan_engine: draftConfig.scan_engine,
+        relay_chain: draftConfig.relay_chain,
+        doubao_model: draftConfig.doubao_model,
+        doubao_code_effort: draftConfig.doubao_code_effort,
+        workbuddy_model: draftConfig.workbuddy_model,
+        qoder_model: draftConfig.qoder_model,
+        gemini_fallback_model: draftConfig.gemini_fallback_model,
+        local_llm_base_url: draftConfig.local_llm_base_url || "http://127.0.0.1:11434/v1",
+        local_llm_model: draftConfig.local_llm_model ?? "",
+        local_llm_scan_model: draftConfig.local_llm_scan_model ?? "",
+        local_llm_timeout_sec: Number(draftConfig.local_llm_timeout_sec) || 180,
+      };
+      if (localLlmKeyDraft.trim()) {
+        args.local_llm_api_key = localLlmKeyDraft.trim();
+      }
+      const res = await app.callServerTool({
+        name: "app_save_bridge_config",
+        arguments: args,
       });
       const payload = extractPayload(res) as { state?: DashboardState; saved?: { config_path?: string } } | null;
+      localLlmKeyDraft = "";
       if (payload?.state) applyState(payload.state);
       showToast(`已保存全局配置到 ${payload?.saved?.config_path || "bridge.config.json"}`);
     } catch (err) {
@@ -977,6 +1260,10 @@ document.addEventListener("input", (ev) => {
   if (filterKey === "search") {
     statsSearch = el.value;
     render();
+    return;
+  }
+  if (el.id === "local-llm-api-key-input") {
+    localLlmKeyDraft = el.value;
     return;
   }
   const cfgKey = el.getAttribute("data-cfg");
@@ -1010,12 +1297,17 @@ document.addEventListener("submit", async (ev) => {
   busy = true;
   render();
   try {
-    if (formType === "calibrate") {
+    if (formType === "add-pool" || formType === "calibrate") {
+      const engine = formType === "add-pool" ? String(fd.get("engine") || "").trim() : pool;
+      if (!engine) {
+        showToast("请输入账户池 ID", true);
+        return;
+      }
       const remaining = Number(fd.get("remaining"));
       const lowRaw = String(fd.get("low_threshold") || "").trim();
       const critRaw = String(fd.get("critical_threshold") || "").trim();
       const note = String(fd.get("note") || "").trim();
-      const args: Record<string, unknown> = { engine: pool, remaining, note };
+      const args: Record<string, unknown> = { engine, remaining, note };
       if (lowRaw !== "") args.low_threshold = Number(lowRaw);
       if (critRaw !== "") args.critical_threshold = Number(critRaw);
 
@@ -1023,9 +1315,10 @@ document.addEventListener("submit", async (ev) => {
       const payload = extractPayload(res) as { updated?: { drift?: number | null }; state?: DashboardState } | null;
       if (payload?.state) applyState(payload.state);
       expandedForm = null;
+      if (formType === "add-pool") showAddPoolForm = false;
       const drift = payload?.updated?.drift;
       const driftText = drift != null && drift !== 0 ? `（校准偏差 ${drift > 0 ? `+${fmtNum(drift)}` : fmtNum(drift)}）` : "";
-      showToast(`${pool} 已校准为 ${fmtNum(remaining)}${driftText}`);
+      showToast(`${engine} 已校准为 ${fmtNum(remaining)}${driftText}`);
     } else if (formType === "deduct") {
       const amount = Number(fd.get("amount"));
       const note = String(fd.get("note") || "").trim();

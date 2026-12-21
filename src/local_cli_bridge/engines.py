@@ -4,16 +4,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import re
 import time
 from typing import Any
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
 from . import __version__
 from .config import (
+    DEFAULT_LOCAL_LLM_BASE_URL,
     BridgeConfig,
     CustomEngineConfig,
     is_api_key_configured,
@@ -185,6 +188,7 @@ def probe_cli_health(cfg: BridgeConfig, deep: bool = False) -> dict[str, object]
         "config_source": cfg.config_source,
         "clis": clis,
         "custom_engines": custom_status,
+        "local_llm": probe_local_llm(cfg),
         "gemini_api_key_configured": is_api_key_configured(cfg.gemini_api_key),
         "scan_engine": cfg.scan_engine,
         "relay_chain": list(cfg.relay_chain),
@@ -198,6 +202,9 @@ def probe_cli_health(cfg: BridgeConfig, deep: bool = False) -> dict[str, object]
             "qoder_model": cfg.qoder_model,
             "workbuddy_model": cfg.workbuddy_model,
             "workbuddy_permission_mode": cfg.workbuddy_permission_mode,
+            "local_llm_base_url": _normalize_openai_base_url(cfg.local_llm_base_url),
+            "local_llm_model": cfg.local_llm_model,
+            "local_llm_scan_model": cfg.local_llm_scan_model,
             "gemini_fallback_model": cfg.gemini_fallback_model,
         },
     }
@@ -421,10 +428,13 @@ def invoke_scan_engine(
     model: str,
     cfg: BridgeConfig,
 ) -> EngineInvocationResult:
-    """Dispatch read-only scan to the configured scan engine (`doubao` or custom engine)."""
+    """Dispatch read-only scan to the configured scan engine (`doubao`, `local_llm`, or custom engine)."""
     engine_name = cfg.scan_engine.strip() or "doubao"
     if engine_name == "doubao":
         return invoke_doubao(workspace, task, model, cfg)
+
+    if engine_name == "local_llm":
+        return invoke_local_llm(workspace, task, model, cfg, scan_mode=True)
 
     if engine_name in cfg.custom_engines:
         prompt = _build_scan_prompt(task)
@@ -445,7 +455,7 @@ def invoke_scan_engine(
 
     return EngineInvocationResult(
         ok=False,
-        output=f"未定义的扫描引擎 `{engine_name}`，请使用 `doubao` 或在 `custom_engines` 中声明。",
+        output=f"未定义的扫描引擎 `{engine_name}`，请使用 `doubao`、`local_llm` 或在 `custom_engines` 中声明。",
         reason="unknown_engine",
         engine=engine_name,
     )
@@ -743,6 +753,446 @@ def _collect_source_context(
     return "\n\n".join(blocks)
 
 
+_SKIP_TREE_DIRS = frozenset(
+    {
+        ".git",
+        ".dart_tool",
+        "build",
+        "node_modules",
+        "target",
+        "dist",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".idea",
+        ".pytest_cache",
+        ".mypy_cache",
+    }
+)
+
+
+def _normalize_openai_base_url(base_url: str) -> str:
+    """Normalize an OpenAI-compatible local server base URL (e.g. Ollama / LM Studio / llama.cpp)."""
+    cleaned = (base_url or "").strip().rstrip("/")
+    if not cleaned:
+        return DEFAULT_LOCAL_LLM_BASE_URL
+    for suffix in ("/chat/completions", "/models"):
+        if cleaned.lower().endswith(suffix):
+            cleaned = cleaned[: -len(suffix)].rstrip("/")
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.path in ("", "/"):
+        cleaned = f"{cleaned}/v1"
+    return cleaned
+
+
+def _build_local_llm_headers(api_key: str) -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    key = (api_key or "").strip()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    return headers
+
+
+def _parse_openai_usage(api_response_data: dict[str, Any] | None) -> UsageMetrics:
+    """Extract token counters from OpenAI-compatible `usage` payload."""
+    if not isinstance(api_response_data, dict):
+        return UsageMetrics(estimated_credits=0.0, usage_source="none")
+    meta = api_response_data.get("usage")
+    if not isinstance(meta, dict):
+        return UsageMetrics(estimated_credits=0.0, usage_source="none")
+
+    def _int_or_none(val: Any) -> int | None:
+        if isinstance(val, bool) or val is None:
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
+
+    in_tok = _int_or_none(meta.get("prompt_tokens"))
+    out_tok = _int_or_none(meta.get("completion_tokens"))
+    total_tok = _int_or_none(meta.get("total_tokens"))
+    if total_tok is None and (in_tok is not None or out_tok is not None):
+        total_tok = (in_tok or 0) + (out_tok or 0)
+    has_any = any(v is not None for v in (in_tok, out_tok, total_tok))
+    return UsageMetrics(
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        total_tokens=total_tok,
+        estimated_credits=0.0,
+        usage_source="reported" if has_any else "none",
+    )
+
+
+def _collect_workspace_tree(workspace: Path, max_entries: int = 80) -> str:
+    """Collect a bounded directory tree snapshot excluding build/cache folders."""
+    entries: list[str] = []
+    root = workspace.resolve()
+    try:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in _SKIP_TREE_DIRS and not d.startswith(".git")
+            )
+            rel_dir = Path(dirpath).relative_to(root)
+            prefix = "" if rel_dir == Path(".") else rel_dir.as_posix() + "/"
+            for fname in sorted(filenames):
+                entries.append(f"{prefix}{fname}")
+                if len(entries) >= max_entries:
+                    entries.append(f"... (已截断，仅展示前 {max_entries} 个文件)")
+                    return "\n".join(entries)
+    except OSError:
+        return ""
+    return "\n".join(entries)
+
+
+_GATEWAY_VIRTUAL_TIERS = frozenset(
+    {
+        "qwen4-fast",
+        "qwen4-think",
+        "qwen4-uncensored-quick",
+        "qwen4-uncensored-think",
+        "qwen4-uncensored-fast",
+        "strata-fast",
+        "strata-think",
+        "strata-uncensored-quick",
+        "strata-uncensored-think",
+        "strata-uncensored-fast",
+    }
+)
+
+
+_ACTIVE_BACKEND_TO_TIERS: dict[str, tuple[str, str]] = {
+    "qwen4-basalt-official": ("qwen4-fast", "qwen4-think"),
+    "qwen4-basalt-uncensored": ("qwen4-uncensored-quick", "qwen4-uncensored-think"),
+    "qwen4-swift": ("qwen4-swift", "qwen4-swift"),
+    "qwen4-strata-official": ("strata-fast", "strata-think"),
+    "qwen4-strata-uncensored": ("strata-uncensored-quick", "strata-uncensored-think"),
+}
+_MODEL_TO_BACKEND_KEY: dict[str, str] = {
+    "qwen4-fast": "qwen4-basalt-official",
+    "qwen4-think": "qwen4-basalt-official",
+    "qwen4-basalt-official": "qwen4-basalt-official",
+    "basalt-official": "qwen4-basalt-official",
+    "qwen4-official": "qwen4-basalt-official",
+    "qwen4": "qwen4-basalt-official",
+    "qwen4-uncensored-quick": "qwen4-basalt-uncensored",
+    "qwen4-uncensored-think": "qwen4-basalt-uncensored",
+    "qwen4-uncensored-fast": "qwen4-basalt-uncensored",
+    "qwen4-basalt-uncensored": "qwen4-basalt-uncensored",
+    "basalt-uncensored": "qwen4-basalt-uncensored",
+    "qwen4-uncensored": "qwen4-basalt-uncensored",
+    "qwen4-swift": "qwen4-swift",
+    "swift": "qwen4-swift",
+    "strata-fast": "qwen4-strata-official",
+    "strata-think": "qwen4-strata-official",
+    "qwen4-strata-official": "qwen4-strata-official",
+    "strata-official": "qwen4-strata-official",
+    "strata-uncensored-quick": "qwen4-strata-uncensored",
+    "strata-uncensored-think": "qwen4-strata-uncensored",
+    "strata-uncensored-fast": "qwen4-strata-uncensored",
+    "qwen4-strata-uncensored": "qwen4-strata-uncensored",
+    "strata-uncensored": "qwen4-strata-uncensored",
+}
+_LOCAL_LLM_BUSY_WINDOW_SEC = 10.0
+
+
+def probe_local_llm_health(cfg: BridgeConfig, base_url: str = "") -> dict[str, Any]:
+    """Quickly inspect gateway `/health` to detect cold/hot_idle/hot_busy backend state."""
+    resolved_base = _normalize_openai_base_url(base_url or cfg.local_llm_base_url)
+    parts = urllib.parse.urlsplit(resolved_base)
+    health_url = f"{parts.scheme}://{parts.netloc}/health"
+    req = urllib.request.Request(health_url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if not isinstance(data, dict) or "active_backend" not in data:
+            return {"reachable": False, "state": "unknown", "health_url": health_url}
+        active = str(data.get("active_backend") or "").strip() or None
+        last_used_raw = data.get("last_used_seconds_ago")
+        last_used = float(last_used_raw) if isinstance(last_used_raw, (int, float)) else None
+        if not active:
+            state = "cold"
+        elif last_used is not None and last_used < _LOCAL_LLM_BUSY_WINDOW_SEC:
+            state = "hot_busy"
+        else:
+            state = "hot_idle"
+        rec_fast, rec_think = _ACTIVE_BACKEND_TO_TIERS.get(active or "", ("", ""))
+        return {
+            "reachable": True,
+            "health_url": health_url,
+            "state": state,
+            "active_backend": active,
+            "last_used_seconds_ago": round(last_used, 1) if last_used is not None else None,
+            "idle_unload_seconds": data.get("idle_unload_seconds"),
+            "recommended_fast_model": rec_fast,
+            "recommended_think_model": rec_think,
+        }
+    except Exception:  # noqa: BLE001
+        return {"reachable": False, "state": "unknown", "health_url": health_url}
+
+
+def probe_local_llm(
+    cfg: BridgeConfig,
+    base_url: str = "",
+    api_key: str = "",
+) -> dict[str, Any]:
+    """Probe an OpenAI-compatible local LLM server via `GET {base_url}/models`."""
+    resolved_base = _normalize_openai_base_url(base_url or cfg.local_llm_base_url)
+    resolved_key = api_key if api_key.strip() else cfg.local_llm_api_key
+    models_url = f"{resolved_base}/models"
+    configured_model = cfg.local_llm_model.strip()
+
+    req = urllib.request.Request(
+        models_url,
+        method="GET",
+        headers=_build_local_llm_headers(resolved_key),
+    )
+    timeout_sec = max(2, min(int(cfg.health_probe_timeout_sec or 5), 5))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw)
+        model_ids: list[str] = []
+        model_details: list[dict[str, Any]] = []
+        raw_list = data.get("data") if isinstance(data, dict) else None
+        if isinstance(raw_list, list):
+            for entry in raw_list:
+                if isinstance(entry, dict) and entry.get("id"):
+                    mid = str(entry["id"]).strip()
+                    if mid and mid not in model_ids:
+                        model_ids.append(mid)
+                        model_details.append(
+                            {
+                                "id": mid,
+                                "context_length": entry.get("context_length"),
+                                "description": str(entry.get("description") or "").strip(),
+                                "loaded": entry.get("loaded"),
+                            }
+                        )
+        return {
+            "available": True,
+            "base_url": resolved_base,
+            "endpoint": models_url,
+            "configured_model": configured_model,
+            "configured_scan_model": cfg.local_llm_scan_model.strip(),
+            "models": model_ids,
+            "model_details": model_details,
+            "available_models_count": len(model_ids),
+            "configured_model_available": (
+                (configured_model in model_ids) if (model_ids and configured_model) else None
+            ),
+            "gateway_health": probe_local_llm_health(cfg, base_url=resolved_base),
+            "error": "",
+        }
+    except urllib.error.HTTPError as exc:
+        err_body = _sanitize_probe_text(exc.read().decode("utf-8", errors="replace"), 160)
+        return {
+            "available": False,
+            "base_url": resolved_base,
+            "endpoint": models_url,
+            "configured_model": configured_model,
+            "models": [],
+            "available_models_count": 0,
+            "configured_model_available": False if configured_model else None,
+            "error": f"HTTP {exc.code}: {err_body}" if err_body else f"HTTP {exc.code}",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "available": False,
+            "base_url": resolved_base,
+            "endpoint": models_url,
+            "configured_model": configured_model,
+            "models": [],
+            "available_models_count": 0,
+            "configured_model_available": False if configured_model else None,
+            "error": _sanitize_probe_text(str(exc), 160),
+        }
+
+
+def invoke_local_llm(
+    workspace: Path,
+    task: str,
+    model: str,
+    cfg: BridgeConfig,
+    context_files: list[str] | None = None,
+    handoff_path: str = "",
+    scan_mode: bool = False,
+) -> EngineInvocationResult:
+    """Invoke an OpenAI-compatible local LLM server (Ollama / LM Studio / llama.cpp / vLLM)."""
+    started = time.monotonic()
+    base_url = _normalize_openai_base_url(cfg.local_llm_base_url)
+    explicit_model = model.strip()
+    default_model = (
+        (cfg.local_llm_scan_model.strip() or cfg.local_llm_model.strip())
+        if scan_mode
+        else cfg.local_llm_model.strip()
+    )
+    selected_model = explicit_model or default_model
+
+    if not explicit_model:
+        gw = probe_local_llm_health(cfg, base_url=base_url)
+        gw_state = gw.get("state")
+        active_backend = str(gw.get("active_backend") or "")
+        if gw_state == "hot_idle" and active_backend in _ACTIVE_BACKEND_TO_TIERS:
+            rec_fast, rec_think = _ACTIVE_BACKEND_TO_TIERS[active_backend]
+            selected_model = rec_fast if scan_mode else rec_think
+        elif gw_state == "hot_busy" and active_backend:
+            target_backend = _MODEL_TO_BACKEND_KEY.get(selected_model, "")
+            if target_backend and target_backend != active_backend:
+                return EngineInvocationResult(
+                    ok=False,
+                    output=(
+                        f"本地网关当前正忙（活动后端 `{active_backend}`，{gw.get('last_used_seconds_ago')}s 前刚使用），"
+                        "为避免打断当前客户端并触发后端重加载，本次已安全跳过。"
+                    ),
+                    reason="local_llm_busy",
+                    engine="local_llm",
+                    model=selected_model,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                )
+
+    if not selected_model:
+        probe = probe_local_llm(cfg, base_url=base_url)
+        if probe.get("available") and probe.get("models"):
+            selected_model = str(probe["models"][0]).strip()
+        elif not probe.get("available"):
+            return EngineInvocationResult(
+                ok=False,
+                output=(
+                    f"无法连接本地模型服务 `{base_url}`（{probe.get('error') or '连接失败'}）。"
+                    "请先启动 Ollama / LM Studio / llama.cpp / vLLM，或在控制台「路由与配置」中核对地址。"
+                ),
+                reason="request_error",
+                engine="local_llm",
+                model="",
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
+        else:
+            return EngineInvocationResult(
+                ok=False,
+                output=(
+                    f"本地模型服务 `{base_url}` 已连通，但未检测到已加载模型且未配置 `local_llm_model`。"
+                    "例如 Ollama 可先执行 `ollama pull <模型名>`，或在控制台「路由与配置」中指定模型名称。"
+                ),
+                reason="missing_model",
+                engine="local_llm",
+                model="",
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
+
+    handoff_context = ""
+    try:
+        handoff_file = resolve_handoff_path(
+            workspace, handoff_path=handoff_path, default_rel=cfg.handoff_path
+        )
+        if handoff_file.is_file():
+            handoff_context = handoff_file.read_text(encoding="utf-8", errors="replace")[:6000]
+    except ValueError:
+        handoff_context = ""
+
+    source_context = _collect_source_context(
+        workspace,
+        context_files=context_files,
+        handoff_path=handoff_path,
+        default_handoff_rel=cfg.handoff_path,
+    )
+
+    if scan_mode:
+        tree_snapshot = _collect_workspace_tree(workspace)
+        system_prompt = (
+            "你是代码库与长文档前端初筛助手（只读分析，不直接修改文件）。"
+            "请基于提供的目录结构与源码片段给出精炼、准确的中文摘要。"
+        )
+        user_prompt = _build_scan_prompt(task) + f"\n\n工作区路径: {workspace}\n"
+        if tree_snapshot:
+            user_prompt += f"\n工作区文件列表（已跳过构建/缓存目录）:\n```\n{tree_snapshot}\n```\n"
+    else:
+        system_prompt = (
+            "你是本地编码助手，当前通过 OpenAI 兼容接口接入 mcp-cli-relay。"
+            "请输出精确、可直接落盘的代码修改方案（统一 diff 补丁或完整目标文件内容）及自测建议，供主大脑核查。"
+        )
+        user_prompt = f"工作区路径: {workspace}\n\n任务说明:\n{task.strip()}\n"
+
+    if handoff_context:
+        user_prompt += f"\n当前交接单上下文:\n{handoff_context}\n"
+    if source_context:
+        user_prompt += f"\n核心源码上下文:\n{source_context}\n"
+
+    chat_url = f"{base_url}/chat/completions"
+    body_obj: dict[str, Any] = {
+        "model": selected_model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "stream": False,
+    }
+    if selected_model not in _GATEWAY_VIRTUAL_TIERS:
+        body_obj["temperature"] = 0.2
+    payload = json.dumps(body_obj).encode("utf-8")
+
+    req = urllib.request.Request(
+        chat_url,
+        data=payload,
+        method="POST",
+        headers=_build_local_llm_headers(cfg.local_llm_api_key),
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=cfg.local_llm_timeout_sec) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        duration_ms = int((time.monotonic() - started) * 1000)
+        data = json.loads(raw)
+        choices = data.get("choices") or []
+        message = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}
+        text = str(message.get("content") or "").strip()
+        if not text:
+            text = str(message.get("reasoning_content") or "").strip()
+        if not text:
+            return EngineInvocationResult(
+                ok=False,
+                output=f"本地模型返回内容为空: {truncate_output(raw, 2000)}",
+                reason="empty_output",
+                engine="local_llm",
+                model=selected_model,
+                duration_ms=duration_ms,
+            )
+        usage = _parse_openai_usage(data)
+        return EngineInvocationResult(
+            ok=True,
+            output=truncate_output(text),
+            reason="ok",
+            engine="local_llm",
+            model=str(data.get("model") or selected_model).strip() or selected_model,
+            usage=usage,
+            duration_ms=duration_ms,
+        )
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        reason = f"http_{exc.code}"
+        if exc.code in (401, 403):
+            reason = "auth_error"
+        elif exc.code == 429:
+            reason = "quota_exhausted"
+        return EngineInvocationResult(
+            ok=False,
+            output=f"本地模型 HTTP {exc.code}（{chat_url}）: {truncate_output(err_body, 2000)}",
+            reason=reason,
+            engine="local_llm",
+            model=selected_model,
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return EngineInvocationResult(
+            ok=False,
+            output=f"本地模型请求异常（{chat_url}）: {exc}",
+            reason="request_error",
+            engine="local_llm",
+            model=selected_model,
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
+
+
 def invoke_gemini_fallback(
     workspace: Path,
     task: str,
@@ -889,6 +1339,8 @@ def _engine_display_name(engine_key: str, cfg: BridgeConfig) -> str:
         return "Qoder CLI"
     if engine_key == "workbuddy":
         return "WorkBuddy CLI"
+    if engine_key == "local_llm":
+        return f"本地模型 ({cfg.local_llm_model or 'auto'})"
     if engine_key == "gemini_api":
         return f"Gemini API ({cfg.gemini_fallback_model})"
     return f"Custom CLI ({engine_key})"
@@ -997,6 +1449,15 @@ def select_smart_relay_chain(
     reasons: list[str] = []
     if base_reason:
         reasons.append(base_reason)
+    if "local_llm" in final_chain and not pref:
+        gw = probe_local_llm_health(cfg)
+        if gw.get("state") == "hot_busy":
+            non_local = [e for e in final_chain if e not in ("local_llm", "gemini_api")]
+            tail_api = [e for e in final_chain if e == "gemini_api"]
+            final_chain = [*non_local, "local_llm", *tail_api]
+            reasons.append(
+                f"本地网关 `{gw.get('active_backend')}` 忙碌中，已将 `local_llm` 后置避免抢卡"
+            )
     if final_chain != baseline and demoted_notes:
         reasons.append("因 " + "、".join(demoted_notes) + "，已动态调整顺位")
     return final_chain, "；".join(reasons)
@@ -1038,14 +1499,25 @@ def run_relay_execution(
         is_first = idx == 0
         attempt_event_id = uuid.uuid4().hex[:16]
 
-        if engine_key == "gemini_api":
-            res = invoke_gemini_fallback(
-                workspace,
-                task,
-                cfg,
-                context_files=context_files,
-                handoff_path=handoff_path,
-            )
+        if engine_key in ("gemini_api", "local_llm"):
+            if engine_key == "gemini_api":
+                res = invoke_gemini_fallback(
+                    workspace,
+                    task,
+                    cfg,
+                    context_files=context_files,
+                    handoff_path=handoff_path,
+                )
+            else:
+                res = invoke_local_llm(
+                    workspace,
+                    task,
+                    primary_model if is_first else "",
+                    cfg,
+                    context_files=context_files,
+                    handoff_path=handoff_path,
+                    scan_mode=False,
+                )
             deducted, deduct_source = _deduct_ledger_for_result(
                 ledger, engine_key, res, event_id=attempt_event_id, session_id=sid
             )
@@ -1053,7 +1525,7 @@ def run_relay_execution(
                 trace = "\n".join(f"- {n}" for n in fallback_notes)
                 receipt = format_receipt_banner(
                     f"{tier_label} {display_name}",
-                    "",
+                    res.model if engine_key == "local_llm" else "",
                     res.duration_ms,
                     res.usage,
                     changed_files=[],

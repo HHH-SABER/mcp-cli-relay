@@ -368,6 +368,8 @@ def compute_deduction_amount(
         return round(float(usage.reported_credits), 4), "reported"
 
     pool = "doubao" if (engine or "").strip() == "doubao_code" else (engine or "").strip()
+    if pool == "local_llm":
+        return 0.0, "none"
     rates = learned_rates if isinstance(learned_rates, dict) else {}
 
     learned_per_1k = _to_float(rates.get("credits_per_1k_tokens"))
