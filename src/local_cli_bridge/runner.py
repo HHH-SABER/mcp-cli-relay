@@ -13,6 +13,8 @@ AUTH_ERROR_PATTERNS = (
     "not logged in",
     "please login",
     "please log in",
+    "please use /login",
+    "401 authentication required",
     "login required",
     "authentication failed",
     "unauthenticated",

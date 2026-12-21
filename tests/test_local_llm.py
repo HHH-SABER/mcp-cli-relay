@@ -202,3 +202,49 @@ def test_server_exports_and_dashboard_ui_markers(tmp_path: Path, monkeypatch) ->
     assert "add-pool" in html
     assert "probe-local-llm" in html
     assert "local_llm_scan_model" in html
+
+
+def test_workbuddy_exit_zero_401_is_treated_as_auth_error_without_deduction(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    quota_file = tmp_path / "quotas.json"
+    ledger = engines.QuotaLedger(quota_file)
+    ledger.calibrate("workbuddy", remaining=500.0)
+
+    monkeypatch.setattr("local_cli_bridge.engines.resolve_cli", lambda _names: "codebuddy.cmd")
+    monkeypatch.setattr(
+        "local_cli_bridge.engines.run_cli_subprocess",
+        lambda *_a, **_kw: (
+            True,
+            0,
+            json.dumps(
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": True,
+                    "result": (
+                        "401 Authentication required. Please use /login command to sign in to your account "
+                        "(auth-type:cli-external-link,token-type:Bearer,token-length:1655)"
+                    ),
+                }
+            ),
+            "",
+        ),
+    )
+
+    cfg = config.BridgeConfig(quota_path=quota_file, stats_path=tmp_path / "stats.jsonl")
+    res = engines.invoke_workbuddy(ws, "test", "glm-5.3-flash", "acceptEdits", cfg)
+    assert res.ok is False
+    assert res.reason == "auth_error"
+
+    deducted, source = engines._deduct_ledger_for_result(ledger, "workbuddy", res)
+    assert (deducted, source) == (0.0, "none")
+    assert ledger.snapshot()["pools"]["workbuddy"]["remaining"] == 500.0
+    assert ledger.get_status("workbuddy") == "healthy"
+
+    # Also ensure long valid outputs containing auth keywords are NOT falsely rejected
+    long_code = "def check():\n" + "    # comment about unauthorized\n" * 40 + "    return True\n"
+    assert engines._detect_soft_failure(long_code, long_code) is None
+

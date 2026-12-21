@@ -234,6 +234,42 @@ def _classify_failure_reason(code: int, stdout: str, stderr: str) -> str:
     return f"exit_{code}"
 
 
+def _detect_soft_failure(final_text: str, raw_stdout: str) -> str | None:
+    """Detect CLI auth/quota/error payloads returned with exit code 0."""
+    is_json_error = False
+    stripped = (raw_stdout or "").strip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            top = json.loads(stripped)
+            items = top if isinstance(top, list) else [top]
+            if any(isinstance(item, dict) and item.get("is_error") is True for item in items):
+                is_json_error = True
+        except json.JSONDecodeError:
+            pass
+    if not is_json_error:
+        for line in stripped.splitlines():
+            cleaned = line.strip()
+            if not (cleaned.startswith("{") and cleaned.endswith("}")):
+                continue
+            try:
+                parsed = json.loads(cleaned)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict) and parsed.get("is_error") is True:
+                is_json_error = True
+                break
+
+    short_text = (final_text or "").strip()
+    if short_text and (is_json_error or len(short_text) <= 600):
+        if looks_like_auth_error(short_text, ""):
+            return "auth_error"
+        if looks_like_quota_exhausted(short_text, ""):
+            return "quota_exhausted"
+    if is_json_error:
+        return "cli_error"
+    return None
+
+
 @dataclass(frozen=True)
 class EngineInvocationResult:
     """Normalized execution result from any scan, CLI, or API engine."""
@@ -329,6 +365,18 @@ def invoke_doubao(
     final_text, usage = _finalize_cli_output(
         raw_output, "doubao", selected_model, cfg, parse_json=cfg.json_output_mode
     )
+    soft_reason = _detect_soft_failure(final_text, raw_output)
+    if soft_reason:
+        return EngineInvocationResult(
+            ok=False,
+            output=f"豆包 CLI 返回错误（{soft_reason}）: {truncate_output(final_text, 4000)}",
+            reason=soft_reason,
+            engine="doubao",
+            model=selected_model,
+            usage=usage,
+            changed_files=unexpected_changes,
+            duration_ms=duration_ms,
+        )
     return EngineInvocationResult(
         ok=True,
         output=final_text,
@@ -411,6 +459,17 @@ def invoke_doubao_code(
     final_text, usage = _finalize_cli_output(
         raw_output, "doubao_code", selected_model, cfg, parse_json=cfg.json_output_mode
     )
+    soft_reason = _detect_soft_failure(final_text, raw_output)
+    if soft_reason:
+        return EngineInvocationResult(
+            ok=False,
+            output=f"Doubao Code CLI 返回错误（{soft_reason}）: {truncate_output(final_text, 4000)}",
+            reason=soft_reason,
+            engine="doubao_code",
+            model=selected_model,
+            usage=usage,
+            duration_ms=duration_ms,
+        )
     return EngineInvocationResult(
         ok=True,
         output=final_text,
@@ -525,6 +584,17 @@ def invoke_qoder(
     final_text, usage = _finalize_cli_output(
         raw_output, "qoder", selected_model, cfg, parse_json=cfg.json_output_mode
     )
+    soft_reason = _detect_soft_failure(final_text, raw_output)
+    if soft_reason:
+        return EngineInvocationResult(
+            ok=False,
+            output=f"Qoder CLI 返回错误（{soft_reason}）: {truncate_output(final_text, 4000)}",
+            reason=soft_reason,
+            engine="qoder",
+            model=selected_model,
+            usage=usage,
+            duration_ms=duration_ms,
+        )
     return EngineInvocationResult(
         ok=True,
         output=final_text,
@@ -596,6 +666,17 @@ def invoke_workbuddy(
     final_text, usage = _finalize_cli_output(
         raw_output, "workbuddy", selected_model, cfg, parse_json=cfg.json_output_mode
     )
+    soft_reason = _detect_soft_failure(final_text, raw_output)
+    if soft_reason:
+        return EngineInvocationResult(
+            ok=False,
+            output=f"WorkBuddy CLI 返回错误（{soft_reason}）: {truncate_output(final_text, 4000)}",
+            reason=soft_reason,
+            engine="workbuddy",
+            model=selected_model,
+            usage=usage,
+            duration_ms=duration_ms,
+        )
     return EngineInvocationResult(
         ok=True,
         output=final_text,
@@ -685,6 +766,17 @@ def invoke_custom_engine(
         )
 
     final_text, usage = _finalize_cli_output(raw_output, name, selected_model, cfg, parse_json=True)
+    soft_reason = _detect_soft_failure(final_text, raw_output)
+    if soft_reason:
+        return EngineInvocationResult(
+            ok=False,
+            output=f"自定义引擎 `{name}` 返回错误（{soft_reason}）: {truncate_output(final_text, 4000)}",
+            reason=soft_reason,
+            engine=name,
+            model=selected_model,
+            usage=usage,
+            duration_ms=duration_ms,
+        )
     return EngineInvocationResult(
         ok=True,
         output=final_text,
