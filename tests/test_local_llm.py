@@ -248,3 +248,16 @@ def test_workbuddy_exit_zero_401_is_treated_as_auth_error_without_deduction(
     long_code = "def check():\n" + "    # comment about unauthorized\n" * 40 + "    return True\n"
     assert engines._detect_soft_failure(long_code, long_code) is None
 
+
+def test_gateway_virtual_tier_mappings_include_xhigh_and_nano() -> None:
+    for tier in ("strata-xhigh", "qwen4-xhigh", "strata-uncensored-xhigh", "qwen4-uncensored-xhigh"):
+        assert tier in engines._GATEWAY_VIRTUAL_TIERS
+    assert engines._MODEL_TO_BACKEND_KEY["qwen4-fast"] == "qwen4-strata-official"
+    assert engines._MODEL_TO_BACKEND_KEY["qwen4-think"] == "qwen4-strata-official"
+    assert engines._MODEL_TO_BACKEND_KEY["qwen4-xhigh"] == "qwen4-strata-official"
+    assert engines._MODEL_TO_BACKEND_KEY["strata-uncensored-xhigh"] == "qwen4-strata-uncensored"
+    assert engines._MODEL_TO_BACKEND_KEY["qwen4-uncensored-xhigh"] == "qwen4-basalt-uncensored"
+    assert engines._ACTIVE_BACKEND_TO_TIERS["nano-strata-ultra"] == ("nano-strata-ultra", "nano-strata-ultra")
+    assert engines._MODEL_TO_BACKEND_KEY["nano-ultra"] == "nano-strata-ultra"
+    assert engines._MODEL_TO_BACKEND_KEY["nano-basalt"] == "nano-basalt"
+
