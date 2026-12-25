@@ -365,3 +365,75 @@ def test_pre_invocation_hook_dynamic_routing_and_difficulty(tmp_path: Path, monk
     assert "自动路由至 `workbuddy`" in msg
     assert 'difficulty="hard"' in msg
     assert "deepseek-v4-pro/high" in msg
+
+
+def test_workbuddy_default_and_fallback_config(tmp_path: Path, monkeypatch) -> None:
+    cfg_path = tmp_path / "bridge.config.json"
+    cfg_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("BRIDGE_CONFIG_PATH", str(cfg_path))
+    monkeypatch.delenv("WORKBUDDY_MODEL", raising=False)
+    monkeypatch.delenv("WORKBUDDY_FALLBACK_MODEL", raising=False)
+
+    cfg = load_config()
+    assert cfg.workbuddy_model == "kimi-k3.2-flash"
+    assert cfg.workbuddy_fallback_model == "deepseek-v4.1-flash"
+
+    monkeypatch.setenv("WORKBUDDY_FALLBACK_MODEL", "")
+    assert load_config().workbuddy_fallback_model == ""
+    monkeypatch.delenv("WORKBUDDY_FALLBACK_MODEL", raising=False)
+
+    save_user_config_updates(
+        {"workbuddy_fallback_model": "deepseek-v4.1-flash"},
+        target_path=cfg_path,
+    )
+    saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert saved["workbuddy_fallback_model"] == "deepseek-v4.1-flash"
+
+    save_user_config_updates(
+        {"workbuddy_fallback_model": ""},
+        target_path=cfg_path,
+    )
+    cleared = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert cleared["workbuddy_fallback_model"] == ""
+
+
+def test_invoke_workbuddy_fallback_flag_and_retry_on_unavailable(tmp_path: Path, monkeypatch) -> None:
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    cfg = BridgeConfig(json_output_mode=False)
+    seen_cmds: list[list[str]] = []
+    outcomes = [
+        (False, 1, "", "Error: model not found: kimi-k3.2-flash"),
+        (True, 0, "OK", ""),
+    ]
+
+    monkeypatch.setattr("local_cli_bridge.engines.resolve_cli", lambda _names: "codebuddy.cmd")
+    monkeypatch.setattr("local_cli_bridge.engines.get_git_status_snapshot", lambda _ws: [])
+
+    def fake_run(cmd, _cwd, _stdin, _timeout):
+        seen_cmds.append(cmd)
+        return outcomes[len(seen_cmds) - 1]
+
+    monkeypatch.setattr("local_cli_bridge.engines.run_cli_subprocess", fake_run)
+
+    res = invoke_workbuddy(
+        ws, "只读分析", "kimi-k3.2-flash", "acceptEdits", cfg, effort="high", read_only=True
+    )
+
+    assert len(seen_cmds) == 2
+    cmd_first = seen_cmds[0]
+    assert _pair(cmd_first, "--model") == "kimi-k3.2-flash"
+    assert _pair(cmd_first, "--fallback-model") == "deepseek-v4.1-flash"
+    assert _pair(cmd_first, "--effort") == "high"
+    assert _pair(cmd_first, "--permission-mode") == "plan"
+    assert _pair(cmd_first, "--disallowedTools") == "Edit,Write"
+
+    cmd_second = seen_cmds[1]
+    assert _pair(cmd_second, "--model") == "deepseek-v4.1-flash"
+    assert "--fallback-model" not in cmd_second
+    assert _pair(cmd_second, "--effort") == "high"
+    assert _pair(cmd_second, "--permission-mode") == "plan"
+    assert _pair(cmd_second, "--disallowedTools") == "Edit,Write"
+
+    assert res.ok is True
+    assert res.model == "deepseek-v4.1-flash"

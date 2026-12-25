@@ -12,7 +12,8 @@
         "DOUBAO_MODEL": "person-deepseek-v4-1-flash-261017",
         "DOUBAO_SCAN_EFFORT": "medium",
         "DOUBAO_CODE_EFFORT": "max",
-        "WORKBUDDY_MODEL": "glm-5.3-flash",
+        "WORKBUDDY_MODEL": "kimi-k3.2-flash",
+        "WORKBUDDY_FALLBACK_MODEL": "deepseek-v4.1-flash",
         "WORKBUDDY_PERMISSION_MODE": "acceptEdits",
         "QODER_MODEL": "MiniMax-M4",
         "BRIDGE_RELAY_CHAIN": "doubao_code,workbuddy,qoder,gemini_api"

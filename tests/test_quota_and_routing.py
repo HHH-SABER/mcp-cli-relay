@@ -87,8 +87,11 @@ def test_execute_with_doubao_coding_mode_and_ledger_deduction(tmp_path: Path, mo
     ws.mkdir()
     stats_file = tmp_path / "stats.jsonl"
     quota_file = tmp_path / "quotas.json"
+    empty_cfg = tmp_path / "empty_bridge.config.json"
+    empty_cfg.write_text("{}", encoding="utf-8")
     monkeypatch.setenv("BRIDGE_STATS_PATH", str(stats_file))
     monkeypatch.setenv("BRIDGE_QUOTA_PATH", str(quota_file))
+    monkeypatch.setenv("BRIDGE_CONFIG_PATH", str(empty_cfg))
 
     manage_quota_budget(action="set", engine="doubao", remaining=7727.0)
 
@@ -177,8 +180,11 @@ def test_cross_session_reconciliation_and_idempotency(tmp_path: Path, monkeypatc
     ws_b = tmp_path / "ws_b"
     ws_a.mkdir()
     ws_b.mkdir()
+    empty_cfg = tmp_path / "empty_bridge.config.json"
+    empty_cfg.write_text("{}", encoding="utf-8")
     monkeypatch.setenv("BRIDGE_STATS_PATH", str(stats_file))
     monkeypatch.setenv("BRIDGE_QUOTA_PATH", str(quota_file))
+    monkeypatch.setenv("BRIDGE_CONFIG_PATH", str(empty_cfg))
 
     manage_quota_budget(action="set", engine="workbuddy", remaining=434.65)
 
@@ -237,8 +243,11 @@ def test_timed_out_tier1_attempt_deducts_and_records_before_fallback(tmp_path: P
     ws.mkdir()
     stats_file = tmp_path / "stats.jsonl"
     quota_file = tmp_path / "quotas.json"
+    empty_cfg = tmp_path / "empty_bridge.config.json"
+    empty_cfg.write_text("{}", encoding="utf-8")
     monkeypatch.setenv("BRIDGE_STATS_PATH", str(stats_file))
     monkeypatch.setenv("BRIDGE_QUOTA_PATH", str(quota_file))
+    monkeypatch.setenv("BRIDGE_CONFIG_PATH", str(empty_cfg))
     monkeypatch.setenv("BRIDGE_SESSION_ID", "session-timeout-test")
     monkeypatch.setenv("BRIDGE_RELAY_CHAIN", "qoder,workbuddy,gemini_api")
 
@@ -367,8 +376,11 @@ def test_timeout_never_marks_exhausted_and_cooldown_auto_recovers(tmp_path: Path
     ws.mkdir()
     stats_file = tmp_path / "stats.jsonl"
     quota_file = tmp_path / "quotas.json"
+    empty_cfg = tmp_path / "empty_bridge.config.json"
+    empty_cfg.write_text("{}", encoding="utf-8")
     monkeypatch.setenv("BRIDGE_STATS_PATH", str(stats_file))
     monkeypatch.setenv("BRIDGE_QUOTA_PATH", str(quota_file))
+    monkeypatch.setenv("BRIDGE_CONFIG_PATH", str(empty_cfg))
 
     manage_quota_budget(action="set", engine="doubao", remaining=7727.0)
     monkeypatch.setattr("local_cli_bridge.engines.resolve_cli", lambda _names: "doubao.cmd")

@@ -205,6 +205,7 @@ def probe_cli_health(cfg: BridgeConfig, deep: bool = False) -> dict[str, object]
             "workbuddy_hard_model": cfg.workbuddy_hard_model,
             "workbuddy_hard_effort": cfg.workbuddy_hard_effort,
             "workbuddy_model": cfg.workbuddy_model,
+            "workbuddy_fallback_model": cfg.workbuddy_fallback_model,
             "workbuddy_permission_mode": cfg.workbuddy_permission_mode,
             "local_llm_base_url": _normalize_openai_base_url(cfg.local_llm_base_url),
             "local_llm_model": cfg.local_llm_model,
@@ -784,6 +785,30 @@ def invoke_qoder(
     )
 
 
+_MODEL_UNAVAILABLE_KEYWORDS = (
+    "model not found",
+    "unknown model",
+    "invalid model",
+    "unsupported model",
+    "model_not_found",
+    "does not exist",
+    "no access to model",
+    "not available",
+    "not supported",
+    "overloaded",
+    "模型不存在",
+    "暂不支持",
+    "不可用",
+    "无权限",
+)
+
+
+def _looks_like_model_unavailable(text: str) -> bool:
+    """Return True when error text indicates a missing, unsupported, or overloaded model."""
+    lowered = (text or "").lower()
+    return any(keyword in lowered for keyword in _MODEL_UNAVAILABLE_KEYWORDS)
+
+
 def invoke_workbuddy(
     workspace: Path,
     task: str,
@@ -792,6 +817,8 @@ def invoke_workbuddy(
     cfg: BridgeConfig,
     effort: str = "",
     read_only: bool = False,
+    _allow_fallback: bool = True,
+    _pre_git_snapshot: list[str] | None = None,
 ) -> EngineInvocationResult:
     """Run WorkBuddy (codebuddy/cbc) CLI in non-interactive mode."""
     started = time.monotonic()
@@ -828,14 +855,27 @@ def invoke_workbuddy(
     if selected_model:
         cmd.extend(["--model", selected_model])
 
+    fallback_model = cfg.workbuddy_fallback_model.strip()
+    can_fallback = _allow_fallback and bool(fallback_model) and fallback_model != selected_model
+    if can_fallback:
+        cmd.extend(["--fallback-model", fallback_model])
+
+    git_before = (
+        _pre_git_snapshot
+        if _pre_git_snapshot is not None
+        else (get_git_status_snapshot(workspace) if can_fallback else None)
+    )
     ok, code, stdout, stderr = run_cli_subprocess(cmd, workspace, task.strip(), cfg.coding_cli_timeout_sec)
     duration_ms = int((time.monotonic() - started) * 1000)
 
+    result: EngineInvocationResult
+    error_text = ""
     if not ok:
         detail = stderr or stdout or f"退出码 {code}"
         reason = _classify_failure_reason(code, stdout, stderr)
         partial_usage = _parse_partial_usage(stdout, "workbuddy", selected_model, cfg)
-        return EngineInvocationResult(
+        error_text = f"{stdout or ''}\n{stderr or ''}\n{detail}"
+        result = EngineInvocationResult(
             ok=False,
             output=f"WorkBuddy CLI 失败（{detail}）",
             reason=reason,
@@ -844,41 +884,64 @@ def invoke_workbuddy(
             usage=partial_usage,
             duration_ms=duration_ms,
         )
+    else:
+        raw_output = stdout or stderr
+        if not raw_output:
+            result = EngineInvocationResult(
+                ok=False,
+                output="WorkBuddy CLI 返回空输出",
+                reason="empty_output",
+                engine="workbuddy",
+                model=selected_model,
+                duration_ms=duration_ms,
+            )
+        else:
+            final_text, usage = _finalize_cli_output(
+                raw_output, "workbuddy", selected_model, cfg, parse_json=cfg.json_output_mode
+            )
+            soft_reason = _detect_soft_failure(final_text, raw_output)
+            if soft_reason:
+                error_text = f"{final_text}\n{raw_output}"
+                result = EngineInvocationResult(
+                    ok=False,
+                    output=f"WorkBuddy CLI 返回错误（{soft_reason}）: {truncate_output(final_text, 4000)}",
+                    reason=soft_reason,
+                    engine="workbuddy",
+                    model=selected_model,
+                    usage=usage,
+                    duration_ms=duration_ms,
+                )
+            else:
+                return EngineInvocationResult(
+                    ok=True,
+                    output=final_text,
+                    reason="ok",
+                    engine="workbuddy",
+                    model=selected_model,
+                    usage=usage,
+                    duration_ms=duration_ms,
+                )
 
-    raw_output = stdout or stderr
-    if not raw_output:
-        return EngineInvocationResult(
-            ok=False,
-            output="WorkBuddy CLI 返回空输出",
-            reason="empty_output",
-            engine="workbuddy",
-            model=selected_model,
-            duration_ms=duration_ms,
+    if (
+        can_fallback
+        and not result.ok
+        and result.reason
+        not in ("missing_cli", "auth_error", "auth_or_quota", "quota_exhausted", "timeout")
+        and _looks_like_model_unavailable(error_text)
+        and git_before is not None
+        and not diff_git_snapshots(git_before, get_git_status_snapshot(workspace))
+    ):
+        return invoke_workbuddy(
+            workspace,
+            task,
+            model=fallback_model,
+            permission_mode=permission_mode,
+            cfg=cfg,
+            effort=effort,
+            read_only=read_only,
+            _allow_fallback=False,
         )
-
-    final_text, usage = _finalize_cli_output(
-        raw_output, "workbuddy", selected_model, cfg, parse_json=cfg.json_output_mode
-    )
-    soft_reason = _detect_soft_failure(final_text, raw_output)
-    if soft_reason:
-        return EngineInvocationResult(
-            ok=False,
-            output=f"WorkBuddy CLI 返回错误（{soft_reason}）: {truncate_output(final_text, 4000)}",
-            reason=soft_reason,
-            engine="workbuddy",
-            model=selected_model,
-            usage=usage,
-            duration_ms=duration_ms,
-        )
-    return EngineInvocationResult(
-        ok=True,
-        output=final_text,
-        reason="ok",
-        engine="workbuddy",
-        model=selected_model,
-        usage=usage,
-        duration_ms=duration_ms,
-    )
+    return result
 
 
 def _expand_custom_args(spec: CustomEngineConfig, workspace: Path, selected_model: str) -> list[str]:
@@ -1906,7 +1969,15 @@ def run_relay_execution(
                 workspace, task, resolved_model, cfg, reasoning_effort=resolved_effort
             )
         elif engine_key == "workbuddy":
-            res = invoke_workbuddy(workspace, task, resolved_model, "", cfg, effort=resolved_effort)
+            res = invoke_workbuddy(
+                workspace,
+                task,
+                resolved_model,
+                "",
+                cfg,
+                effort=resolved_effort,
+                _pre_git_snapshot=git_before,
+            )
         elif engine_key in cfg.custom_engines:
             res = invoke_custom_engine(engine_key, workspace, task, model_arg, cfg)
         else:

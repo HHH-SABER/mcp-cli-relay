@@ -154,6 +154,7 @@ def _build_dashboard_state(
             "doubao_code_model": cfg.doubao_code_model,
             "doubao_code_effort": cfg.doubao_code_effort,
             "workbuddy_model": cfg.workbuddy_model,
+            "workbuddy_fallback_model": cfg.workbuddy_fallback_model,
             "workbuddy_permission_mode": cfg.workbuddy_permission_mode,
             "workbuddy_hard_model": cfg.workbuddy_hard_model,
             "workbuddy_hard_effort": cfg.workbuddy_hard_effort,
@@ -426,6 +427,7 @@ def execute_with_workbuddy(
 ) -> str:
     """显式调用腾讯 WorkBuddy CLI 执行编码与快速修复，并记录协作回执到模块三。
 
+    默认模型为 `kimi-k3.2-flash`（不可用/缺失时自动回退 `deepseek-v4.1-flash`）。
     常规活（默认 `difficulty="normal"`）使用 `workbuddy_model`；传 `difficulty="hard"` 自动切换到 `workbuddy_hard_model` + `workbuddy_hard_effort`。
     也可通过 `model` / `effort` 显式覆盖模型与推理强度。
     """
@@ -1016,9 +1018,12 @@ def app_save_bridge_config(
     qoder_hard_effort: str = "",
     workbuddy_hard_model: str | None = None,
     workbuddy_hard_effort: str = "",
+    workbuddy_fallback_model: str | None = None,
 ) -> mcp_types.CallToolResult:
     """App-only tool: persist global user bridge.config.json preferences from the dashboard UI."""
     updates: dict[str, Any] = {}
+    if workbuddy_fallback_model is not None:
+        updates["workbuddy_fallback_model"] = workbuddy_fallback_model.strip()
     if qoder_hard_model is not None:
         updates["qoder_hard_model"] = qoder_hard_model.strip()
     if qoder_hard_effort.strip():
