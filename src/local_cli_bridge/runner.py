@@ -2,12 +2,37 @@
 
 from __future__ import annotations
 
+import contextvars
 import os
 from pathlib import Path
 import signal
 import subprocess
+import threading
+import time
 
 from .config import MAX_OUTPUT_CHARS
+
+_ACTIVE_CANCEL_EVENT: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
+    "bridge_cancel_event", default=None
+)
+
+
+def set_active_cancel_event(event: threading.Event | None) -> contextvars.Token[threading.Event | None]:
+    return _ACTIVE_CANCEL_EVENT.set(event)
+
+
+def reset_active_cancel_event(token: contextvars.Token[threading.Event | None]) -> None:
+    _ACTIVE_CANCEL_EVENT.reset(token)
+
+
+def get_active_cancel_event() -> threading.Event | None:
+    return _ACTIVE_CANCEL_EVENT.get()
+
+
+def is_current_task_cancelled() -> bool:
+    ev = _ACTIVE_CANCEL_EVENT.get()
+    return bool(ev is not None and ev.is_set())
+
 
 AUTH_ERROR_PATTERNS = (
     "not logged in",
@@ -170,8 +195,13 @@ def run_cli_subprocess(
     cwd: Path,
     stdin_text: str | None,
     timeout_sec: int,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[bool, int, str, str]:
-    """Execute a CLI command with UTF-8 pipes and process-tree timeout cleanup."""
+    """Execute a CLI command with UTF-8 pipes and process-tree timeout/cancel cleanup."""
+    effective_cancel = cancel_event if cancel_event is not None else _ACTIVE_CANCEL_EVENT.get()
+    if effective_cancel is not None and effective_cancel.is_set():
+        return False, -3, "", "已由用户主动停止。"
+
     popen_kwargs: dict[str, object] = {
         "cwd": str(cwd),
         "stdin": subprocess.PIPE,
@@ -192,19 +222,63 @@ def run_cli_subprocess(
     except OSError as exc:
         return False, -2, "", f"启动进程失败: {exc}"
 
-    try:
-        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout_sec)
-        return proc.returncode == 0, proc.returncode, (stdout or "").strip(), (stderr or "").strip()
-    except subprocess.TimeoutExpired as exc:
-        _terminate_process_tree(proc)
+    if effective_cancel is None:
         try:
-            rem_out, rem_err = proc.communicate(timeout=3)
-        except (OSError, subprocess.TimeoutExpired):
-            rem_out, rem_err = "", ""
-        partial_out = ((exc.stdout or "") if isinstance(exc.stdout, str) else "") + (rem_out or "")
-        partial_err = ((exc.stderr or "") if isinstance(exc.stderr, str) else "") + (rem_err or "")
-        msg = f"执行超时（超过 {timeout_sec} 秒）。{partial_err.strip()}".strip()
-        return False, -1, partial_out.strip(), msg
+            stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout_sec)
+            return proc.returncode == 0, proc.returncode, (stdout or "").strip(), (stderr or "").strip()
+        except subprocess.TimeoutExpired as exc:
+            _terminate_process_tree(proc)
+            try:
+                rem_out, rem_err = proc.communicate(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                rem_out, rem_err = "", ""
+            partial_out = ((exc.stdout or "") if isinstance(exc.stdout, str) else "") + (rem_out or "")
+            partial_err = ((exc.stderr or "") if isinstance(exc.stderr, str) else "") + (rem_err or "")
+            msg = f"执行超时（超过 {timeout_sec} 秒）。{partial_err.strip()}".strip()
+            return False, -1, partial_out.strip(), msg
+
+    result_box: dict[str, object] = {}
+    done_event = threading.Event()
+
+    def _communicate() -> None:
+        try:
+            result_box["output"] = proc.communicate(input=stdin_text)
+        except Exception as exc:  # noqa: BLE001
+            result_box["error"] = exc
+        finally:
+            done_event.set()
+
+    worker = threading.Thread(target=_communicate, name=f"cli-io-{proc.pid}", daemon=True)
+    worker.start()
+
+    deadline = time.monotonic() + timeout_sec
+    step = 0.15
+    while not done_event.wait(timeout=step):
+        if effective_cancel.is_set():
+            _terminate_process_tree(proc)
+            done_event.wait(timeout=3)
+            partial_out, partial_err = _collect_box_output(result_box)
+            msg = f"已由用户主动停止。{partial_err.strip()}".strip()
+            return False, -3, partial_out.strip(), msg
+        if time.monotonic() >= deadline:
+            _terminate_process_tree(proc)
+            done_event.wait(timeout=3)
+            partial_out, partial_err = _collect_box_output(result_box)
+            msg = f"执行超时（超过 {timeout_sec} 秒）。{partial_err.strip()}".strip()
+            return False, -1, partial_out.strip(), msg
+
+    if "error" in result_box:
+        raise result_box["error"]  # type: ignore[misc]
+    stdout, stderr = result_box.get("output", ("", ""))  # type: ignore[misc]
+    return proc.returncode == 0, proc.returncode, (stdout or "").strip(), (stderr or "").strip()
+
+
+def _collect_box_output(result_box: dict[str, object]) -> tuple[str, str]:
+    output = result_box.get("output")
+    if isinstance(output, tuple) and len(output) == 2:
+        out, err = output
+        return str(out or ""), str(err or "")
+    return "", ""
 
 
 def get_git_status_snapshot(workspace: Path) -> list[str] | None:

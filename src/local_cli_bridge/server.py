@@ -137,6 +137,7 @@ def _build_dashboard_state(
 
     return {
         "version": __version__,
+        "paused": cfg.paused,
         "reconcile_info": reconcile_info,
         "quota": quota_snapshot,
         "cross_session": cross_session,
@@ -145,6 +146,7 @@ def _build_dashboard_state(
         "active_jobs": _JOB_MANAGER.list_jobs(),
         "discovered_clis": discover_installed_clis(cfg),
         "config": {
+            "paused": cfg.paused,
             "config_source": cfg.config_source,
             "user_config_path": str(default_config_path()),
             "scan_engine": cfg.scan_engine,
@@ -190,6 +192,13 @@ def _build_dashboard_state(
 def relay_dashboard_html() -> str:
     """Serve the bundled single-file MCP App UI."""
     return _load_dashboard_html()
+
+
+def _paused_banner() -> str:
+    return (
+        "[mcp-cli-relay 已暂停] 当前已暂停接收新的外部派单（正在运行中的任务不受影响）。"
+        "请前往「多模型控制台」点击顶部「启动」，或调用 control_bridge(action=\"resume\") 恢复。"
+    )
 
 
 def _format_cross_session_summary(cross_data: dict[str, object]) -> str:
@@ -241,6 +250,8 @@ def scan_with_doubao(
     """
     workspace = validate_workspace(workspace_dir)
     cfg = load_config(workspace)
+    if cfg.paused:
+        return _paused_banner()
     sid = current_session_id()
     effective_wait = cfg.mcp_soft_wait_sec if wait_sec is None else wait_sec
 
@@ -339,6 +350,8 @@ def execute_with_doubao(
     """显式调用豆包编码模式（默认 DeepSeek V4.1 Flash `--effort max`）执行大工程量开发与测试，并记录到模块三。"""
     workspace = validate_workspace(workspace_dir)
     cfg = load_config(workspace)
+    if cfg.paused:
+        return _paused_banner()
     sid = current_session_id()
     effective_wait = cfg.mcp_soft_wait_sec if wait_sec is None else wait_sec
 
@@ -433,6 +446,8 @@ def execute_with_workbuddy(
     """
     workspace = validate_workspace(workspace_dir)
     cfg = load_config(workspace)
+    if cfg.paused:
+        return _paused_banner()
     sid = current_session_id()
     effective_wait = cfg.mcp_soft_wait_sec if wait_sec is None else wait_sec
 
@@ -529,6 +544,8 @@ def execute_with_local_llm(
     """显式调用本地 OpenAI 兼容模型（Ollama / LM Studio / llama.cpp / vLLM）生成代码方案或只读摘要，并写入交接单。"""
     workspace = validate_workspace(workspace_dir)
     cfg = load_config(workspace)
+    if cfg.paused:
+        return _paused_banner()
     sid = current_session_id()
     effective_wait = cfg.mcp_soft_wait_sec if wait_sec is None else wait_sec
 
@@ -619,6 +636,8 @@ def execute_with_qoder(
     """
     workspace = validate_workspace(workspace_dir)
     cfg = load_config(workspace)
+    if cfg.paused:
+        return _paused_banner()
     sid = current_session_id()
     effective_wait = cfg.mcp_soft_wait_sec if wait_sec is None else wait_sec
     engine_hint = preferred_engine.strip() or f"relay({workload}/{normalize_difficulty(difficulty)})"
@@ -708,6 +727,55 @@ def wait_bridge_job(job_id: str, wait_sec: float = 120.0) -> str:
 def list_bridge_jobs() -> str:
     """查询当前 MCP 进程内正在运行或近期完成的后台桥接任务列表。"""
     return json.dumps({"jobs": _JOB_MANAGER.list_jobs()}, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def control_bridge(action: str = "status", job_id: str = "") -> str:
+    """控制桥接派单启停与运行中任务终止（`status` / `pause` / `resume` / `start` / `stop` / `stop_all`）。"""
+    act = (action or "status").strip().lower()
+
+    if act == "status":
+        running_jobs = [
+            job for job in _JOB_MANAGER.list_jobs() if job.get("status") == "running"
+        ]
+        return json.dumps(
+            {
+                "paused": load_config().paused,
+                "running_jobs_count": len(running_jobs),
+                "running_jobs": running_jobs,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    if act == "pause":
+        save_user_config_updates({"paused": True})
+        return (
+            "已暂停新的外部派单与自动提醒；正在运行中的任务不受影响。"
+            "如需恢复，请调用 control_bridge(action=\"resume\") 或在「多模型控制台」点击「启动」。"
+        )
+
+    if act in ("resume", "start"):
+        save_user_config_updates({"paused": False})
+        return "已恢复启动：桥接已重新开始接收新的外部派单，自动协作提醒已启用。"
+
+    if act == "stop":
+        cleaned = job_id.strip()
+        if not cleaned:
+            return "请传入需要停止的任务 `job_id`（可先调用 list_bridge_jobs 查询），或使用 action=\"stop_all\" 停止全部运行中任务。"
+        res = _JOB_MANAGER.cancel_job(cleaned)
+        return json.dumps(res, ensure_ascii=False, indent=2)
+
+    if act == "stop_all":
+        res = _JOB_MANAGER.cancel_all_running()
+        res["hint"] = "已发送停止指令，建议稍后检查工作区 `git status` / `git diff` 确认是否有半成品改动。"
+        return json.dumps(res, ensure_ascii=False, indent=2)
+
+    return (
+        f"未知的 action: `{action}`。支持的操作："
+        "`status`（查看暂停状态与运行中任务）、`pause`（暂停新派单）、"
+        "`resume`/`start`（恢复启动）、`stop`（按 job_id 停止单个任务）、`stop_all`（停止全部运行中任务）。"
+    )
 
 
 @mcp.tool(
@@ -1117,6 +1185,25 @@ def app_delete_custom_engine(name: str) -> mcp_types.CallToolResult:
 
     state = _build_dashboard_state()
     return _app_result("ok", {"ok": True, "result": result, "state": state})
+
+
+@mcp.tool(meta=_APP_ONLY_META)
+def app_set_paused(paused: bool) -> mcp_types.CallToolResult:
+    """App-only tool: pause or resume new external dispatches from the dashboard UI."""
+    save_user_config_updates({"paused": bool(paused)})
+    state = _build_dashboard_state()
+    return _app_result("ok", {"ok": True, "paused": bool(paused), "state": state})
+
+
+@mcp.tool(meta=_APP_ONLY_META)
+def app_cancel_jobs(job_id: str = "") -> mcp_types.CallToolResult:
+    """App-only tool: cancel one running job or all running jobs from the dashboard UI."""
+    if job_id.strip():
+        res = _JOB_MANAGER.cancel_job(job_id)
+    else:
+        res = _JOB_MANAGER.cancel_all_running()
+    state = _build_dashboard_state()
+    return _app_result("ok", {"ok": bool(res.get("ok")), "result": res, "state": state})
 
 
 @mcp.tool(meta=_APP_ONLY_META)

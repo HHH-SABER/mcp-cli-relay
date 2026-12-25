@@ -13,6 +13,7 @@ from typing import Any, Callable
 import uuid
 
 from .config import DEFAULT_MCP_SOFT_WAIT_SEC, MAX_MCP_SOFT_WAIT_SEC
+from .runner import reset_active_cancel_event, set_active_cancel_event
 
 _MAX_RETAINED_FINISHED = 50
 
@@ -38,6 +39,7 @@ class BridgeJob:
     result_text: str = ""
     error: str = ""
     done_event: threading.Event = field(default_factory=threading.Event)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
 
     def to_summary(self) -> dict[str, Any]:
         elapsed_ms = int((time.monotonic() - self.started_monotonic) * 1000)
@@ -124,15 +126,17 @@ class JobManager:
         self._persist_snapshot(job)
 
         def _runner() -> None:
+            token = set_active_cancel_event(job.cancel_event)
             try:
                 out = fn()
                 job.result_text = out
-                job.status = "completed"
+                job.status = "cancelled" if job.cancel_event.is_set() else "completed"
             except Exception as exc:  # noqa: BLE001
                 job.error = str(exc)
                 job.result_text = f"[{tool} 后台任务异常] {exc}"
-                job.status = "failed"
+                job.status = "cancelled" if job.cancel_event.is_set() else "failed"
             finally:
+                reset_active_cancel_event(token)
                 job.finished_at = datetime.now(timezone.utc).isoformat()
                 job.done_event.set()
                 self._persist_snapshot(job)
@@ -173,6 +177,44 @@ class JobManager:
             return job.result_text
 
         return self._format_pending_banner(job)
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        """Signal cancellation of a single running background job."""
+        cleaned = (job_id or "").strip()
+        with self._lock:
+            job = self._jobs.get(cleaned)
+        if job is None:
+            return {
+                "ok": False,
+                "reason": "not_found",
+                "job_id": cleaned,
+                "message": "未找到该任务",
+            }
+        if job.status != "running":
+            return {
+                "ok": False,
+                "reason": "not_running",
+                "job_id": cleaned,
+                "status": job.status,
+                "message": "任务已结束",
+            }
+        job.cancel_event.set()
+        return {
+            "ok": True,
+            "job_id": cleaned,
+            "status": "cancelling",
+            "message": "已发送停止指令，正在终止子进程树",
+        }
+
+    def cancel_all_running(self) -> dict[str, Any]:
+        """Signal cancellation of all currently running background jobs."""
+        with self._lock:
+            running = [job for job in self._jobs.values() if job.status == "running"]
+        ids: list[str] = []
+        for job in running:
+            job.cancel_event.set()
+            ids.append(job.job_id)
+        return {"ok": True, "cancelled_ids": ids, "count": len(ids)}
 
     def list_jobs(self) -> list[dict[str, Any]]:
         """Return running and recent background jobs sorted newest first."""

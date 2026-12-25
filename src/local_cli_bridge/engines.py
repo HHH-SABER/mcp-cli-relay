@@ -31,6 +31,7 @@ from .quota import QuotaLedger
 from .runner import (
     diff_git_snapshots,
     get_git_status_snapshot,
+    is_current_task_cancelled,
     looks_like_auth_error,
     looks_like_quota_exhausted,
     run_cli_subprocess,
@@ -186,6 +187,7 @@ def probe_cli_health(cfg: BridgeConfig, deep: bool = False) -> dict[str, object]
         "server": "local-cli-bridge",
         "version": __version__,
         "config_source": cfg.config_source,
+        "paused": cfg.paused,
         "clis": clis,
         "custom_engines": custom_status,
         "local_llm": probe_local_llm(cfg),
@@ -290,6 +292,8 @@ def resolve_model_and_effort(
 
 def _classify_failure_reason(code: int, stdout: str, stderr: str) -> str:
     """Classify non-zero CLI exit; timeouts never fall through to quota-exhaustion detection."""
+    if code == -3:
+        return "cancelled"
     if code == -1:
         return "timeout"
     if looks_like_quota_exhausted(stdout, stderr):
@@ -636,6 +640,13 @@ def invoke_scan_engine(
         candidates = _ordered_auto_scan_candidates(cfg, ledger)
         last_res: EngineInvocationResult | None = None
         for candidate in candidates:
+            if is_current_task_cancelled():
+                return EngineInvocationResult(
+                    ok=False,
+                    output="已由用户主动停止。",
+                    reason="cancelled",
+                    engine="auto",
+                )
             if candidate == "doubao":
                 res = invoke_doubao(workspace, task, model, cfg)
             elif candidate == "local_llm":
@@ -643,6 +654,8 @@ def invoke_scan_engine(
             else:
                 res = _invoke_readonly_git_scan(candidate, workspace, task, model, cfg)
             last_res = res
+            if res.reason == "cancelled":
+                return res
             if res.ok:
                 return res
             if not res.changed_files and res.reason in (
@@ -926,7 +939,14 @@ def invoke_workbuddy(
         can_fallback
         and not result.ok
         and result.reason
-        not in ("missing_cli", "auth_error", "auth_or_quota", "quota_exhausted", "timeout")
+        not in (
+            "missing_cli",
+            "auth_error",
+            "auth_or_quota",
+            "quota_exhausted",
+            "timeout",
+            "cancelled",
+        )
         and _looks_like_model_unavailable(error_text)
         and git_before is not None
         and not diff_git_snapshots(git_before, get_git_status_snapshot(workspace))
@@ -1863,6 +1883,19 @@ def run_relay_execution(
 
     for idx, engine_key in enumerate(chain):
         tier_label = f"Tier {idx + 1}"
+        if is_current_task_cancelled():
+            return RelayResult(
+                ok=False,
+                message="[已由用户主动停止] 本次接力任务已中止，请检查工作区 git status / git diff。",
+                engine=engine_key,
+                tier=tier_label,
+                fallback_count=idx,
+                reason="cancelled",
+                output_chars=0,
+                duration_ms=int((time.monotonic() - relay_started) * 1000),
+                fallback_trace=list(fallback_notes),
+                attempts=attempts,
+            )
         display_name = _engine_display_name(engine_key, cfg)
         is_first = idx == 0
         attempt_event_id = uuid.uuid4().hex[:16]
@@ -1889,6 +1922,40 @@ def run_relay_execution(
             deducted, deduct_source = _deduct_ledger_for_result(
                 ledger, engine_key, res, event_id=attempt_event_id, session_id=sid
             )
+            if res.reason == "cancelled":
+                attempts.append(
+                    {
+                        "event_id": attempt_event_id,
+                        "engine": engine_key,
+                        "tier": tier_label,
+                        "ok": False,
+                        "duration_ms": res.duration_ms,
+                        "reason": res.reason,
+                        "model": res.model,
+                        "usage": res.usage,
+                        "changed_files": [],
+                        "deducted_credits": deducted,
+                        "deduct_source": deduct_source,
+                        "fallback_count": idx,
+                    }
+                )
+                return RelayResult(
+                    ok=False,
+                    message="[已由用户主动停止] 当前外部 CLI 已终止，已停止后续接力。建议检查工作区 git status / git diff。",
+                    engine=engine_key,
+                    tier=tier_label,
+                    fallback_count=idx,
+                    reason="cancelled",
+                    output_chars=0,
+                    model=res.model,
+                    duration_ms=int((time.monotonic() - relay_started) * 1000),
+                    usage=res.usage,
+                    fallback_trace=list(fallback_notes),
+                    deducted_credits=deducted,
+                    deduct_source=deduct_source,
+                    event_id=attempt_event_id,
+                    attempts=attempts,
+                )
             if res.ok:
                 trace = "\n".join(f"- {n}" for n in fallback_notes)
                 receipt = format_receipt_banner(
@@ -1993,6 +2060,42 @@ def run_relay_execution(
         )
         git_after = get_git_status_snapshot(workspace)
         git_diff = diff_git_snapshots(git_before, git_after)
+
+        if res.reason == "cancelled":
+            attempts.append(
+                {
+                    "event_id": attempt_event_id,
+                    "engine": engine_key,
+                    "tier": tier_label,
+                    "ok": False,
+                    "duration_ms": res.duration_ms,
+                    "reason": res.reason,
+                    "model": res.model,
+                    "usage": res.usage,
+                    "changed_files": git_diff,
+                    "deducted_credits": deducted,
+                    "deduct_source": deduct_source,
+                    "fallback_count": idx,
+                }
+            )
+            return RelayResult(
+                ok=False,
+                message="[已由用户主动停止] 当前外部 CLI 已终止，已停止后续接力。建议检查工作区 git status / git diff。",
+                engine=engine_key,
+                tier=tier_label,
+                fallback_count=idx,
+                reason="cancelled",
+                output_chars=0,
+                model=res.model,
+                duration_ms=int((time.monotonic() - relay_started) * 1000),
+                usage=res.usage,
+                changed_files=git_diff,
+                fallback_trace=list(fallback_notes),
+                deducted_credits=deducted,
+                deduct_source=deduct_source,
+                event_id=attempt_event_id,
+                attempts=attempts,
+            )
 
         if res.ok:
             trace = "\n".join(f"- {n}" for n in fallback_notes)

@@ -1,7 +1,7 @@
 {
   "name": "mcp-cli-relay",
   "displayName": "多模型 CLI 桥接编排 (mcp-cli-relay)",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "跨平台多模型 CLI 桥接与省额度编排插件：串联豆包、WorkBuddy、Qoder、本地 OpenAI 兼容模型（Ollama/LM Studio/llama.cpp/vLLM）或自定义编码 CLI，内置原生交互式额度与战报控制台、跨会话自动记账和智能接力降级，支持按实时余额动态推荐路由与按任务难度自动切换强力模型。",
   "logo": "assets/logo.svg",
   "author": {

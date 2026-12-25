@@ -103,6 +103,14 @@ interface LocalLlmProbeResult {
 interface DashboardState {
   version: string;
   initial_tab?: string;
+  paused?: boolean;
+  active_jobs?: Array<{
+    job_id?: string;
+    status?: string;
+    tool?: string;
+    engine_hint?: string;
+    task_summary?: string;
+  }>;
   reconcile_info?: { reconciled_events?: number; by_pool?: Record<string, number> };
   quota: {
     quota_path: string;
@@ -144,6 +152,7 @@ interface DashboardState {
     local_llm_timeout_sec?: number;
     local_llm_api_key_configured?: boolean;
     custom_engines: string[];
+    paused?: boolean;
   };
 }
 
@@ -963,6 +972,10 @@ function render(): void {
     return;
   }
 
+  const isPaused = Boolean(state.paused ?? state.config?.paused);
+  const runningJobs = (state.active_jobs || []).filter((j) => String(j.status || "") === "running");
+  const runningCount = runningJobs.length;
+
   let bodyHtml = "";
   if (activeTab === "overview") bodyHtml = renderOverview();
   else if (activeTab === "stats") bodyHtml = renderStats();
@@ -974,8 +987,19 @@ function render(): void {
       <div class="title-group">
         <h1>多模型控制台</h1>
         <span class="pill">v${esc(state.version)}</span>
+        ${isPaused ? `<span class="pill warn">⏸ 已暂停</span>` : `<span class="pill ok">● 运行中</span>`}
       </div>
       <div class="header-actions">
+        ${
+          isPaused
+            ? `<button class="btn sm primary" data-action="toggle-pause" title="恢复新的外部派单与自动提醒" ${busy ? "disabled" : ""}>▶ 启动</button>`
+            : `<button class="btn sm pause-btn" data-action="toggle-pause" title="暂停新的外部派单与自动提醒（不会强刹运行中任务）" ${busy ? "disabled" : ""}>⏸ 暂停</button>`
+        }
+        ${
+          runningCount > 0
+            ? `<button class="btn sm danger-solid" data-action="stop-jobs" title="立即终止正在运行的后台 CLI 子进程树" ${busy ? "disabled" : ""}>■ 停止 (${runningCount})</button>`
+            : `<button class="btn sm stop-btn-idle" data-action="stop-jobs" title="当前没有正在运行的后台任务" disabled>■ 停止</button>`
+        }
         <button class="btn sm" data-action="refresh" ${busy ? "disabled" : ""}>${busy ? "同步中…" : "刷新"}</button>
       </div>
     </div>
@@ -988,6 +1012,8 @@ function render(): void {
           </div>`
         : ""
     }
+
+    ${isPaused ? `<div class="paused-banner"><span>⏸ 当前已暂停接收新的外部派单与自动协作提醒（正在运行中的任务不受影响）。点击右上角「▶ 启动」随时恢复。</span></div>` : ""}
 
     <div class="tabs">
       <button class="tab-btn ${activeTab === "overview" ? "active" : ""}" data-tab="overview">额度总览与校准</button>
@@ -1020,6 +1046,42 @@ document.addEventListener("click", async (ev) => {
     render();
   } else if (action === "refresh") {
     await refreshState();
+  } else if (action === "toggle-pause") {
+    if (busy || !state) return;
+    const nextPaused = !Boolean(state.paused ?? state.config?.paused);
+    busy = true;
+    render();
+    try {
+      const res = await app.callServerTool({ name: "app_set_paused", arguments: { paused: nextPaused } });
+      const payload = extractPayload(res) as { state?: DashboardState } | null;
+      if (payload?.state) applyState(payload.state);
+      showToast(nextPaused ? "已暂停新的派单与自动提醒（运行中任务继续执行）" : "已恢复启动多模型协作");
+    } catch (err) {
+      showToast(`${nextPaused ? "暂停" : "启动"}失败: ${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      busy = false;
+      render();
+    }
+  } else if (action === "stop-jobs") {
+    if (busy) return;
+    busy = true;
+    render();
+    try {
+      const res = await app.callServerTool({ name: "app_cancel_jobs", arguments: {} });
+      const payload = extractPayload(res) as { result?: { count?: number }; state?: DashboardState } | null;
+      if (payload?.state) applyState(payload.state);
+      const count = Number(payload?.result?.count || 0);
+      showToast(
+        count > 0
+          ? `已向 ${count} 个运行中任务发送停止指令（建议检查工作区 git status / git diff）`
+          : "当前没有正在运行的后台任务"
+      );
+    } catch (err) {
+      showToast(`停止任务失败: ${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      busy = false;
+      render();
+    }
   } else if (action === "toggle-form") {
     const pool = target.getAttribute("data-pool") || "";
     const mode = target.getAttribute("data-mode") as "calibrate" | "deduct";

@@ -111,6 +111,7 @@ html, body {
 
 .header-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -180,6 +181,48 @@ html, body {
 .btn:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+
+.btn.pause-btn {
+  background: var(--bg-1);
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+.btn.pause-btn:hover:not(:disabled) {
+  background: var(--warn-bg);
+}
+
+.btn.danger-solid {
+  background: #dc2626;
+  color: #fff;
+  border-color: #dc2626;
+}
+
+.btn.danger-solid:hover:not(:disabled) {
+  background: #b91c1c;
+  border-color: #b91c1c;
+}
+
+.btn.stop-btn-idle {
+  background: var(--bg-2);
+  color: var(--fg-3);
+  border-color: var(--bd-2);
+  opacity: 0.6;
+}
+
+.paused-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--warn-bg);
+  color: var(--warn);
+  border: 1px solid rgba(217, 119, 6, 0.28);
 }
 
 .toast {

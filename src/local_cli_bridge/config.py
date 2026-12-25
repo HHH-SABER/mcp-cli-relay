@@ -168,6 +168,7 @@ class BridgeConfig:
     )
     custom_engines: dict[str, CustomEngineConfig] = field(default_factory=dict)
     config_source: str = "builtin_defaults"
+    paused: bool = False
 
 
 def candidate_cli_dirs(platform_name: str | None = None) -> list[Path]:
@@ -457,6 +458,10 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
         os.environ.get("BRIDGE_JSON_OUTPUT", file_data.get("json_output_mode", True)),
         True,
     )
+    paused = _parse_bool(
+        os.environ.get("BRIDGE_PAUSED", file_data.get("paused", False)),
+        False,
+    )
     credit_multipliers = _parse_credit_multipliers(file_data.get("credit_multipliers"))
     custom_engines = _parse_custom_engines(file_data.get("custom_engines"))
 
@@ -496,9 +501,11 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
         credit_multipliers=credit_multipliers,
         custom_engines=custom_engines,
         config_source=config_source,
+        paused=paused,
     )
 
 
+_EDITABLE_BOOL_CONFIG_KEYS = frozenset({"paused", "auto_hook_enabled"})
 _EDITABLE_STR_CONFIG_KEYS = frozenset(
     {
         "scan_engine",
@@ -575,6 +582,10 @@ def save_user_config_updates(
                 cleaned = updates[key].strip()
                 if cleaned or key in _ALLOW_EMPTY_STR_CONFIG_KEYS:
                     existing[key] = cleaned
+
+        for key in _EDITABLE_BOOL_CONFIG_KEYS:
+            if key in updates and isinstance(updates[key], bool):
+                existing[key] = bool(updates[key])
 
         if "local_llm_timeout_sec" in updates and updates["local_llm_timeout_sec"] is not None:
             existing["local_llm_timeout_sec"] = _parse_int(

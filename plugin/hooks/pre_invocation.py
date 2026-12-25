@@ -20,7 +20,7 @@ _ACADEMIC_RE = re.compile(
     r"(论文|审稿|开题报告|文献综述|摘要润色|学位论文|期刊投稿|学术写作)"
 )
 _DASHBOARD_RE = re.compile(
-    r"^(打开)?多模型控制台|^查看(一下)?(余额|余量)|^校准(一下)?(余额|余量)"
+    r"^(打开)?多模型控制台|^查看(一下)?(余额|余量)|^校准(一下)?(余额|余量)|(^(暂停|恢复|启动|停止)(一下)?多模型)"
 )
 
 _STATUS_LABELS = {
@@ -47,6 +47,8 @@ def _configure_stdio() -> None:
 def _is_auto_hook_disabled() -> bool:
     if os.environ.get("BRIDGE_DISABLE_AUTO_HOOK", "").strip() == "1":
         return True
+    if os.environ.get("BRIDGE_PAUSED", "").strip() == "1":
+        return True
     cfg_path = Path(
         os.environ.get("BRIDGE_CONFIG_PATH", "").strip()
         or (Path.home() / ".local-cli-bridge" / "bridge.config.json")
@@ -54,7 +56,9 @@ def _is_auto_hook_disabled() -> bool:
     if cfg_path.is_file():
         try:
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("auto_hook_enabled") is False:
+            if isinstance(data, dict) and (
+                data.get("auto_hook_enabled") is False or data.get("paused") is True
+            ):
                 return True
         except (OSError, json.JSONDecodeError):
             pass
