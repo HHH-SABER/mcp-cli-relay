@@ -200,6 +200,10 @@ def probe_cli_health(cfg: BridgeConfig, deep: bool = False) -> dict[str, object]
             "doubao_code_effort": cfg.doubao_code_effort,
             "doubao_code_permission_mode": cfg.doubao_code_permission_mode,
             "qoder_model": cfg.qoder_model,
+            "qoder_hard_model": cfg.qoder_hard_model,
+            "qoder_hard_effort": cfg.qoder_hard_effort,
+            "workbuddy_hard_model": cfg.workbuddy_hard_model,
+            "workbuddy_hard_effort": cfg.workbuddy_hard_effort,
             "workbuddy_model": cfg.workbuddy_model,
             "workbuddy_permission_mode": cfg.workbuddy_permission_mode,
             "local_llm_base_url": _normalize_openai_base_url(cfg.local_llm_base_url),
@@ -221,6 +225,66 @@ def _build_scan_prompt(task: str) -> str:
         "2. 300 字以内的核心逻辑摘要与结构结论。\n\n"
         f"任务描述：\n{task.strip()}"
     )
+
+
+def normalize_difficulty(difficulty: str = "normal") -> str:
+    """Normalize difficulty alias into easy / normal / hard."""
+    raw = (difficulty or "normal").strip().lower()
+    if raw in ("easy", "light", "simple", "low"):
+        return "easy"
+    if raw in ("hard", "complex", "heavy", "high"):
+        return "hard"
+    return "normal"
+
+
+def resolve_model_and_effort(
+    engine_key: str,
+    cfg: BridgeConfig,
+    difficulty: str = "normal",
+    explicit_model: str = "",
+    explicit_effort: str = "",
+) -> tuple[str, str]:
+    """Resolve effective (model, reasoning_effort) for an engine based on task difficulty."""
+    diff = normalize_difficulty(difficulty)
+    model_override = (explicit_model or "").strip()
+    effort_override = (explicit_effort or "").strip()
+
+    if engine_key == "workbuddy":
+        if diff == "hard":
+            return (
+                model_override or cfg.workbuddy_hard_model or cfg.workbuddy_model,
+                effort_override or cfg.workbuddy_hard_effort,
+            )
+        if diff == "easy":
+            return (
+                model_override or cfg.workbuddy_model,
+                effort_override or "low",
+            )
+        return (model_override or cfg.workbuddy_model, effort_override)
+
+    if engine_key == "qoder":
+        if diff == "hard":
+            return (
+                model_override or cfg.qoder_hard_model or cfg.qoder_model,
+                effort_override or cfg.qoder_hard_effort,
+            )
+        if diff == "easy":
+            return (
+                model_override or cfg.qoder_model,
+                effort_override or "low",
+            )
+        return (model_override or cfg.qoder_model, effort_override)
+
+    if engine_key in ("doubao_code", "doubao"):
+        base_model = cfg.doubao_code_model if engine_key == "doubao_code" else cfg.doubao_model
+        if diff == "hard":
+            return (model_override or base_model, effort_override or cfg.doubao_code_effort)
+        if diff == "easy":
+            return (model_override or base_model, effort_override or "low")
+        base_effort = cfg.doubao_code_effort if engine_key == "doubao_code" else cfg.doubao_scan_effort
+        return (model_override or base_model, effort_override or base_effort)
+
+    return (model_override, effort_override)
 
 
 def _classify_failure_reason(code: int, stdout: str, stderr: str) -> str:
@@ -481,19 +545,121 @@ def invoke_doubao_code(
     )
 
 
+def _ordered_auto_scan_candidates(cfg: BridgeConfig, ledger: QuotaLedger) -> list[str]:
+    """Order auto scan candidates by local hot-idle preference, relay order, and quota health."""
+    local_prefix: list[str] = []
+    if cfg.local_llm_base_url.strip() and probe_local_llm_health(cfg).get("state") == "hot_idle":
+        local_prefix.append("local_llm")
+
+    base_pool = ["workbuddy", "doubao", "qoder"]
+    pool_ordered: list[str] = []
+    for item in cfg.relay_chain:
+        mapped = "doubao" if item == "doubao_code" else item
+        if mapped in base_pool and mapped not in pool_ordered:
+            pool_ordered.append(mapped)
+    for item in base_pool:
+        if item not in pool_ordered:
+            pool_ordered.append(item)
+
+    healthy: list[str] = []
+    low: list[str] = []
+    critical: list[str] = []
+    for item in pool_ordered:
+        status = ledger.get_status(item)
+        if status in ("healthy", "untracked"):
+            healthy.append(item)
+        elif status == "low":
+            low.append(item)
+        elif status == "critical":
+            critical.append(item)
+
+    ranked = [*local_prefix, *healthy, *low, *critical]
+    if not any(item in ranked for item in base_pool):
+        ranked = [*local_prefix, *base_pool]
+
+    deduped: list[str] = []
+    for item in ranked:
+        if item not in deduped:
+            deduped.append(item)
+    return deduped
+
+
+def _invoke_readonly_git_scan(
+    engine_name: str,
+    workspace: Path,
+    task: str,
+    model: str,
+    cfg: BridgeConfig,
+) -> EngineInvocationResult:
+    """Run WorkBuddy or Qoder in read-only scan mode with git change tracking."""
+    prompt = _build_scan_prompt(task)
+    git_before = get_git_status_snapshot(workspace)
+    if engine_name == "workbuddy":
+        res = invoke_workbuddy(workspace, prompt, model, "plan", cfg, read_only=True)
+    else:
+        res = invoke_qoder(workspace, prompt, model, cfg, read_only=True)
+    git_after = get_git_status_snapshot(workspace)
+    unexpected = diff_git_snapshots(git_before, git_after)
+    return EngineInvocationResult(
+        ok=res.ok,
+        output=res.output,
+        reason=res.reason,
+        engine=res.engine or engine_name,
+        model=res.model,
+        usage=res.usage,
+        changed_files=unexpected,
+        duration_ms=res.duration_ms,
+    )
+
+
 def invoke_scan_engine(
     workspace: Path,
     task: str,
     model: str,
     cfg: BridgeConfig,
 ) -> EngineInvocationResult:
-    """Dispatch read-only scan to the configured scan engine (`doubao`, `local_llm`, or custom engine)."""
+    """Dispatch read-only scan to the configured scan engine (`doubao`, `local_llm`, `workbuddy`, `qoder`, `auto`, or custom engine)."""
     engine_name = cfg.scan_engine.strip() or "doubao"
     if engine_name == "doubao":
         return invoke_doubao(workspace, task, model, cfg)
 
     if engine_name == "local_llm":
         return invoke_local_llm(workspace, task, model, cfg, scan_mode=True)
+
+    if engine_name in ("workbuddy", "qoder"):
+        return _invoke_readonly_git_scan(engine_name, workspace, task, model, cfg)
+
+    if engine_name == "auto":
+        ledger = QuotaLedger(cfg.quota_path)
+        ledger.reconcile_from_stats(cfg.stats_path)
+        candidates = _ordered_auto_scan_candidates(cfg, ledger)
+        last_res: EngineInvocationResult | None = None
+        for candidate in candidates:
+            if candidate == "doubao":
+                res = invoke_doubao(workspace, task, model, cfg)
+            elif candidate == "local_llm":
+                res = invoke_local_llm(workspace, task, model, cfg, scan_mode=True)
+            else:
+                res = _invoke_readonly_git_scan(candidate, workspace, task, model, cfg)
+            last_res = res
+            if res.ok:
+                return res
+            if not res.changed_files and res.reason in (
+                "missing_cli",
+                "auth_error",
+                "auth_or_quota",
+                "quota_exhausted",
+            ):
+                continue
+            return res
+        if last_res is not None:
+            return last_res
+        return EngineInvocationResult(
+            ok=False,
+            output="自动扫描无可用候选引擎。",
+            reason="unknown_engine",
+            engine="auto",
+        )
 
     if engine_name in cfg.custom_engines:
         prompt = _build_scan_prompt(task)
@@ -514,7 +680,7 @@ def invoke_scan_engine(
 
     return EngineInvocationResult(
         ok=False,
-        output=f"未定义的扫描引擎 `{engine_name}`，请使用 `doubao`、`local_llm` 或在 `custom_engines` 中声明。",
+        output=f"未定义的扫描引擎 `{engine_name}`，请使用 `doubao`、`local_llm`、`workbuddy`、`qoder`、`auto` 或在 `custom_engines` 中声明。",
         reason="unknown_engine",
         engine=engine_name,
     )
@@ -525,6 +691,8 @@ def invoke_qoder(
     task: str,
     model: str,
     cfg: BridgeConfig,
+    reasoning_effort: str = "",
+    read_only: bool = False,
 ) -> EngineInvocationResult:
     """Run Qoder CLI in non-interactive mode."""
     started = time.monotonic()
@@ -539,15 +707,25 @@ def invoke_qoder(
             model=selected_model,
         )
 
+    if read_only:
+        perm_args = [
+            "--permission-mode",
+            "default",
+            "--disallowed-tools",
+            "Edit,Write,NotebookEdit",
+        ]
+    else:
+        perm_args = ["--permission-mode", "accept_edits"]
     cmd = [
         exe,
         "-p",
         "-w",
         str(workspace),
-        "--permission-mode",
-        "accept_edits",
+        *perm_args,
         "--no-session-persistence",
     ]
+    if reasoning_effort.strip():
+        cmd.extend(["--reasoning-effort", reasoning_effort.strip()])
     if cfg.json_output_mode:
         cmd.extend(["-o", "json"])
     if selected_model:
@@ -612,6 +790,8 @@ def invoke_workbuddy(
     model: str,
     permission_mode: str,
     cfg: BridgeConfig,
+    effort: str = "",
+    read_only: bool = False,
 ) -> EngineInvocationResult:
     """Run WorkBuddy (codebuddy/cbc) CLI in non-interactive mode."""
     started = time.monotonic()
@@ -626,8 +806,21 @@ def invoke_workbuddy(
             model=selected_model,
         )
 
-    selected_perm = permission_mode.strip() or cfg.workbuddy_permission_mode
-    cmd = [exe, "-p", "-y", "--permission-mode", selected_perm]
+    if read_only:
+        cmd = [
+            exe,
+            "-p",
+            "-y",
+            "--permission-mode",
+            "plan",
+            "--disallowedTools",
+            "Edit,Write",
+        ]
+    else:
+        selected_perm = permission_mode.strip() or cfg.workbuddy_permission_mode
+        cmd = [exe, "-p", "-y", "--permission-mode", selected_perm]
+    if effort.strip():
+        cmd.extend(["--effort", effort.strip()])
     if cfg.json_output_mode:
         cmd.extend(["--output-format", "json"])
     if cfg.workbuddy_no_session_persistence:
@@ -1517,7 +1710,7 @@ def select_smart_relay_chain(
         base_reason = f"显式指定优先引擎 `{pref}`"
     elif diff == "hard":
         baseline = _merge_baseline(["qoder", "doubao_code", "workbuddy"])
-        base_reason = "高难度任务优先启用精锐 Qoder"
+        base_reason = "高难度任务启用强力模型与高推理强度（优先 Qoder / WorkBuddy）"
     elif wl == "large":
         baseline = _merge_baseline(["doubao_code", "workbuddy", "qoder"])
         base_reason = "大工程量任务优先使用豆包主力池"
@@ -1596,7 +1789,14 @@ def run_relay_execution(
     fallback_notes: list[str] = []
     attempts: list[dict[str, Any]] = []
     sid = current_session_id()
-    routing_banner = f"[智能路由: {routing_reason} | 顺位: {' -> '.join(chain)}]" if routing_reason else ""
+    norm_diff = normalize_difficulty(difficulty)
+    routing_parts: list[str] = []
+    if routing_reason:
+        routing_parts.append(f"智能路由: {routing_reason}")
+    if norm_diff != "normal":
+        routing_parts.append(f"难度: {norm_diff}")
+    routing_parts.append(f"顺位: {' -> '.join(chain)}")
+    routing_banner = f"[{' | '.join(routing_parts)}]" if (routing_reason or norm_diff != "normal") else ""
 
     for idx, engine_key in enumerate(chain):
         tier_label = f"Tier {idx + 1}"
@@ -1692,13 +1892,21 @@ def run_relay_execution(
 
         git_before = get_git_status_snapshot(workspace)
         model_arg = primary_model if is_first else ""
+        resolved_model, resolved_effort = resolve_model_and_effort(
+            engine_key,
+            cfg,
+            difficulty=difficulty,
+            explicit_model=model_arg,
+        )
 
         if engine_key == "doubao_code":
-            res = invoke_doubao_code(workspace, task, model_arg, "", cfg)
+            res = invoke_doubao_code(workspace, task, resolved_model, resolved_effort, cfg)
         elif engine_key == "qoder":
-            res = invoke_qoder(workspace, task, model_arg, cfg)
+            res = invoke_qoder(
+                workspace, task, resolved_model, cfg, reasoning_effort=resolved_effort
+            )
         elif engine_key == "workbuddy":
-            res = invoke_workbuddy(workspace, task, model_arg, "", cfg)
+            res = invoke_workbuddy(workspace, task, resolved_model, "", cfg, effort=resolved_effort)
         elif engine_key in cfg.custom_engines:
             res = invoke_custom_engine(engine_key, workspace, task, model_arg, cfg)
         else:
@@ -1727,6 +1935,11 @@ def run_relay_execution(
                 fallback_count=idx,
             )
             header = f"[实际执行层级: {tier_label} - {display_name}{suffix}]"
+            if norm_diff != "normal" or resolved_effort:
+                meta_bits = [f"难度={norm_diff}"]
+                if resolved_effort:
+                    meta_bits.append(f"effort={resolved_effort}")
+                header = header[:-1] + " | " + ", ".join(meta_bits) + "]"
             if write_handoff:
                 handoff_body = f"{receipt}\n\n**执行引擎**: {tier_label} - {display_name}{suffix}\n\n"
                 if trace:

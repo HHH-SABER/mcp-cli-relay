@@ -1,12 +1,11 @@
 # 多模型省额度路由规则 (mcp-cli-relay)
 
-1. **一读（低成本只读初筛）**：需读取 **≥2 个源码文件**、跨目录搜索或总结长文档时，严禁主大脑直接遍历全库，优先调用 `scan_with_doubao`（排除 `build/`、`.dart_tool/`、`node_modules/` 等缓存目录），生成精简摘要并写入 `HANDOFF.md` 模块一。
+1. **一读（低成本只读初筛）**：需读取 **≥2 个源码文件**、跨目录搜索或总结长文档时，严禁主大脑直接遍历全库，调用 `scan_with_doubao`（当前已支持 `auto` / `workbuddy` / `qoder` / `doubao` / `local_llm` / 自定义引擎，按实时提醒推荐顺位执行，排除 `build/`、`.dart_tool/`、`node_modules/` 等缓存目录），生成精简摘要并写入 `HANDOFF.md` 模块一。
 2. **二划（窄视野架构规划）**：主大脑规划阶段只读 `HANDOFF.md` 与模块一列出的 1~3 个核心文件，严禁全库扫描；规划输出写入 `HANDOFF.md` 模块二。
-3. **三施工（按工作量切片与难度智能调度）**：
-   - **大任务强制切片**：单次派给外部 CLI 的改动**严格控制在 ≤3 个文件、目标单一**，大需求必须拆成小切片分批派发与验收，杜绝 600 秒跑飞超时或改乱代码；
-   - **大工程量 / 多切片重构与测试**：优先调用 `execute_with_doubao` 或 `execute_with_qoder(..., workload="large")`；
-   - **中小工作量（改动 1~3 个文件或 ≥10 行逻辑）/ 修 Bug**：优先调用 `execute_with_qoder(..., workload="small")` 或 `execute_with_workbuddy`；
-   - **高难度硬骨头 / 前两级多次未解**：调用 `execute_with_qoder(..., difficulty="hard")` 动用精锐模型；
+3. **三施工（按健康顺位与难度智能调度）**：
+   - **大任务强制切片**：单次派给外部 CLI 的改动**严格控制在 ≤3 个文件、目标单一**，大需求必须拆成小切片分批派发与验收；
+   - **健康优先引擎调度**：按 PreInvocation 动态提醒的当前健康优先引擎调度（豆包余额偏低/告急/耗尽时改派 `execute_with_workbuddy` 或 `execute_with_qoder`）；
+   - **难度分档铁律**：`easy` / `normal`（简单/常规）使用默认经济主力模型（或显式传 `difficulty="easy"` / `"normal"`）；`hard`（高难度硬骨头 / 复杂架构 / 并发或疑难 Bug / 多次未解）显式传 `difficulty="hard"`（如 `execute_with_qoder(..., difficulty="hard")` 或 `execute_with_workbuddy(..., difficulty="hard")`）自动切换强力模型与高推理强度；
    - **本地热态模型优先（零成本）**：若自动提醒显示本地网关为**热态空闲**，摘要、长文档、日志分析、单文件方案/脚本草稿、代码解释优先派 `execute_with_local_llm`（自动复用当前热后端对应档位，不抢卡不切换）；若为**忙碌中**（10 秒内刚被其他客户端使用），禁止强切后端；若为**冷态**，单次小活走云端 CLI，批量多轮任务可按需预热一次。
 4. **特例铁律**：
    - 仅**单文件 ≤10 行微调**（改变量名、修单行语法错）与纯问答直接完成，不走多模型接力闭环；

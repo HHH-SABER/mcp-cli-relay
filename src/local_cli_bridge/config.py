@@ -27,8 +27,12 @@ DEFAULT_DOUBAO_CODE_MODEL = "person-deepseek-v4-1-flash-261017"
 DEFAULT_DOUBAO_CODE_EFFORT = "max"
 DEFAULT_DOUBAO_CODE_PERMISSION_MODE = "always_allow"
 DEFAULT_QODER_MODEL = "MiniMax-M4"
+DEFAULT_QODER_HARD_MODEL = ""
+DEFAULT_QODER_HARD_EFFORT = "high"
 DEFAULT_WORKBUDDY_MODEL = "glm-5.3-flash"
 DEFAULT_WORKBUDDY_PERMISSION_MODE = "acceptEdits"
+DEFAULT_WORKBUDDY_HARD_MODEL = "deepseek-v4-pro"
+DEFAULT_WORKBUDDY_HARD_EFFORT = "high"
 DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-4-hydrogen"
 DEFAULT_LOCAL_LLM_BASE_URL = "http://127.0.0.1:11434/v1"
 DEFAULT_LOCAL_LLM_MODEL = ""
@@ -47,6 +51,10 @@ DEFAULT_CREDIT_MULTIPLIERS: dict[str, float] = {
     "workbuddy": 0.1,
     "glm-5.3-flash": 0.08,
     "glm-5.3": 0.25,
+    "kimi-k3.2-flash": 0.1,
+    "deepseek-v4-pro": 0.3,
+    "glm-5.4": 0.3,
+    "kimi-k3.1-pro": 0.3,
     "local_llm": 0.0,
     "gemini_api": 1.0,
 }
@@ -127,8 +135,12 @@ class BridgeConfig:
     doubao_code_effort: str = DEFAULT_DOUBAO_CODE_EFFORT
     doubao_code_permission_mode: str = DEFAULT_DOUBAO_CODE_PERMISSION_MODE
     qoder_model: str = DEFAULT_QODER_MODEL
+    qoder_hard_model: str = DEFAULT_QODER_HARD_MODEL
+    qoder_hard_effort: str = DEFAULT_QODER_HARD_EFFORT
     workbuddy_model: str = DEFAULT_WORKBUDDY_MODEL
     workbuddy_permission_mode: str = DEFAULT_WORKBUDDY_PERMISSION_MODE
+    workbuddy_hard_model: str = DEFAULT_WORKBUDDY_HARD_MODEL
+    workbuddy_hard_effort: str = DEFAULT_WORKBUDDY_HARD_EFFORT
     workbuddy_no_session_persistence: bool = True
     gemini_api_key: str = ""
     gemini_fallback_model: str = DEFAULT_GEMINI_FALLBACK_MODEL
@@ -323,6 +335,14 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
     qoder_model = os.environ.get(
         "QODER_MODEL", str(file_data.get("qoder_model", DEFAULT_QODER_MODEL))
     ).strip() or DEFAULT_QODER_MODEL
+    qoder_hard_model = os.environ.get(
+        "QODER_HARD_MODEL",
+        str(file_data.get("qoder_hard_model", DEFAULT_QODER_HARD_MODEL)),
+    ).strip()
+    qoder_hard_effort = os.environ.get(
+        "QODER_HARD_EFFORT",
+        str(file_data.get("qoder_hard_effort", DEFAULT_QODER_HARD_EFFORT)),
+    ).strip() or DEFAULT_QODER_HARD_EFFORT
     workbuddy_model = os.environ.get(
         "WORKBUDDY_MODEL", str(file_data.get("workbuddy_model", DEFAULT_WORKBUDDY_MODEL))
     ).strip() or DEFAULT_WORKBUDDY_MODEL
@@ -330,6 +350,14 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
         "WORKBUDDY_PERMISSION_MODE",
         str(file_data.get("workbuddy_permission_mode", DEFAULT_WORKBUDDY_PERMISSION_MODE)),
     ).strip() or DEFAULT_WORKBUDDY_PERMISSION_MODE
+    workbuddy_hard_model = os.environ.get(
+        "WORKBUDDY_HARD_MODEL",
+        str(file_data.get("workbuddy_hard_model", DEFAULT_WORKBUDDY_HARD_MODEL)),
+    ).strip()
+    workbuddy_hard_effort = os.environ.get(
+        "WORKBUDDY_HARD_EFFORT",
+        str(file_data.get("workbuddy_hard_effort", DEFAULT_WORKBUDDY_HARD_EFFORT)),
+    ).strip() or DEFAULT_WORKBUDDY_HARD_EFFORT
 
     workbuddy_no_persist = _parse_bool(
         os.environ.get(
@@ -430,8 +458,12 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
         doubao_code_effort=doubao_code_effort,
         doubao_code_permission_mode=doubao_code_perm,
         qoder_model=qoder_model,
+        qoder_hard_model=qoder_hard_model,
+        qoder_hard_effort=qoder_hard_effort,
         workbuddy_model=workbuddy_model,
         workbuddy_permission_mode=workbuddy_perm,
+        workbuddy_hard_model=workbuddy_hard_model,
+        workbuddy_hard_effort=workbuddy_hard_effort,
         workbuddy_no_session_persistence=workbuddy_no_persist,
         gemini_api_key=gemini_api_key,
         gemini_fallback_model=gemini_fallback_model,
@@ -467,6 +499,10 @@ _EDITABLE_STR_CONFIG_KEYS = frozenset(
         "workbuddy_model",
         "workbuddy_permission_mode",
         "qoder_model",
+        "qoder_hard_model",
+        "qoder_hard_effort",
+        "workbuddy_hard_model",
+        "workbuddy_hard_effort",
         "gemini_fallback_model",
         "local_llm_base_url",
         "local_llm_model",
@@ -474,7 +510,14 @@ _EDITABLE_STR_CONFIG_KEYS = frozenset(
         "local_llm_api_key",
     }
 )
-_ALLOW_EMPTY_STR_CONFIG_KEYS = frozenset({"local_llm_model", "local_llm_scan_model"})
+_ALLOW_EMPTY_STR_CONFIG_KEYS = frozenset(
+    {
+        "local_llm_model",
+        "local_llm_scan_model",
+        "qoder_hard_model",
+        "workbuddy_hard_model",
+    }
+)
 
 
 def _write_json_atomic(config_file: Path, payload: dict[str, Any]) -> None:

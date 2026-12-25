@@ -31,8 +31,10 @@ from .engines import (
     invoke_local_llm,
     invoke_scan_engine,
     invoke_workbuddy,
+    normalize_difficulty,
     probe_cli_health,
     probe_local_llm,
+    resolve_model_and_effort,
     run_relay_execution,
     validate_workspace,
 )
@@ -153,7 +155,11 @@ def _build_dashboard_state(
             "doubao_code_effort": cfg.doubao_code_effort,
             "workbuddy_model": cfg.workbuddy_model,
             "workbuddy_permission_mode": cfg.workbuddy_permission_mode,
+            "workbuddy_hard_model": cfg.workbuddy_hard_model,
+            "workbuddy_hard_effort": cfg.workbuddy_hard_effort,
             "qoder_model": cfg.qoder_model,
+            "qoder_hard_model": cfg.qoder_hard_model,
+            "qoder_hard_effort": cfg.qoder_hard_effort,
             "gemini_fallback_model": cfg.gemini_fallback_model,
             "local_llm_base_url": cfg.local_llm_base_url,
             "local_llm_model": cfg.local_llm_model,
@@ -228,7 +234,10 @@ def scan_with_doubao(
     handoff_path: str = "",
     wait_sec: float | None = None,
 ) -> str:
-    """调用配置的只读扫描引擎（默认豆包 CLI，可替换为其他 CLI）扫描全库或长文档，并将摘要与协作回执写入交接单模块一。"""
+    """调用配置的只读扫描引擎扫描全库或长文档，并将摘要与协作回执写入交接单模块一。
+
+    通过 `scan_engine` 支持 `"auto"`（按额度与热态自动选择扫描引擎）、`"workbuddy"`、`"qoder"`、`"doubao"`、`"local_llm"` 或在 `custom_engines` 中声明的自定义引擎。
+    """
     workspace = validate_workspace(workspace_dir)
     cfg = load_config(workspace)
     sid = current_session_id()
@@ -412,8 +421,14 @@ def execute_with_workbuddy(
     append: bool = False,
     handoff_path: str = "",
     wait_sec: float | None = None,
+    difficulty: str = "normal",
+    effort: str = "",
 ) -> str:
-    """显式调用腾讯 WorkBuddy CLI（默认 glm-5.3-flash）执行中小工作量编码与快速修复，并记录协作回执到模块三。"""
+    """显式调用腾讯 WorkBuddy CLI 执行编码与快速修复，并记录协作回执到模块三。
+
+    常规活（默认 `difficulty="normal"`）使用 `workbuddy_model`；传 `difficulty="hard"` 自动切换到 `workbuddy_hard_model` + `workbuddy_hard_effort`。
+    也可通过 `model` / `effort` 显式覆盖模型与推理强度。
+    """
     workspace = validate_workspace(workspace_dir)
     cfg = load_config(workspace)
     sid = current_session_id()
@@ -424,8 +439,17 @@ def execute_with_workbuddy(
         ledger = QuotaLedger(cfg.quota_path)
         started = time.monotonic()
 
+        resolved_model, resolved_effort = resolve_model_and_effort(
+            "workbuddy",
+            cfg,
+            difficulty=difficulty,
+            explicit_model=model,
+            explicit_effort=effort,
+        )
         git_before = get_git_status_snapshot(workspace)
-        res = invoke_workbuddy(workspace, task, model, permission_mode, cfg)
+        res = invoke_workbuddy(
+            workspace, task, resolved_model, permission_mode, cfg, effort=resolved_effort
+        )
         git_after = get_git_status_snapshot(workspace)
         changed_files = diff_git_snapshots(git_before, git_after)
         duration_ms = res.duration_ms or int((time.monotonic() - started) * 1000)
@@ -458,7 +482,7 @@ def execute_with_workbuddy(
             return f"[execute_with_workbuddy 失败]\n{res.output}"
 
         receipt = format_receipt_banner(
-            "WorkBuddy CLI",
+            f"WorkBuddy CLI ({resolved_effort})" if resolved_effort else "WorkBuddy CLI",
             res.model,
             duration_ms,
             res.usage,
@@ -587,12 +611,15 @@ def execute_with_qoder(
     preferred_engine: str = "",
     wait_sec: float | None = None,
 ) -> str:
-    """按工作量/难度与剩余额度智能调度接力链执行编码任务，含脏工作区熔断与协作回执。"""
+    """按工作量/难度与剩余额度智能调度接力链执行编码任务，含脏工作区熔断与协作回执。
+
+    传 `difficulty="hard"` 时优先启用精锐引擎并自动切换强力模型与高推理强度（如 `qoder_hard_model` / `qoder_hard_effort`、WorkBuddy 强力配置）。
+    """
     workspace = validate_workspace(workspace_dir)
     cfg = load_config(workspace)
     sid = current_session_id()
     effective_wait = cfg.mcp_soft_wait_sec if wait_sec is None else wait_sec
-    engine_hint = preferred_engine.strip() or f"relay({workload}/{difficulty})"
+    engine_hint = preferred_engine.strip() or f"relay({workload}/{normalize_difficulty(difficulty)})"
 
     def _run() -> str:
         recorder = StatsRecorder(cfg.stats_path)
@@ -985,9 +1012,21 @@ def app_save_bridge_config(
     local_llm_api_key: str = "",
     clear_local_llm_api_key: bool = False,
     local_llm_timeout_sec: int | None = None,
+    qoder_hard_model: str | None = None,
+    qoder_hard_effort: str = "",
+    workbuddy_hard_model: str | None = None,
+    workbuddy_hard_effort: str = "",
 ) -> mcp_types.CallToolResult:
     """App-only tool: persist global user bridge.config.json preferences from the dashboard UI."""
     updates: dict[str, Any] = {}
+    if qoder_hard_model is not None:
+        updates["qoder_hard_model"] = qoder_hard_model.strip()
+    if qoder_hard_effort.strip():
+        updates["qoder_hard_effort"] = qoder_hard_effort.strip()
+    if workbuddy_hard_model is not None:
+        updates["workbuddy_hard_model"] = workbuddy_hard_model.strip()
+    if workbuddy_hard_effort.strip():
+        updates["workbuddy_hard_effort"] = workbuddy_hard_effort.strip()
     if scan_engine.strip():
         updates["scan_engine"] = scan_engine.strip()
     if relay_chain:
