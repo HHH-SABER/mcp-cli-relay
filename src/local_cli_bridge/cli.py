@@ -130,7 +130,11 @@ def cmd_scan(args: argparse.Namespace) -> int:
         wait_sec=args.timeout,
     )
     print(result)
-    if "[scan_with_doubao 失败" in result or "[mcp-cli-relay 已关闭]" in result:
+    if (
+        "[scan_with_doubao 失败" in result
+        or "[mcp-cli-relay 已暂停]" in result
+        or "[mcp-cli-relay 已关闭]" in result
+    ):
         return 1
     if args.copy_desktop:
         bundle = build_desktop_handoff_bundle(
@@ -192,7 +196,11 @@ def cmd_run_plan(args: argparse.Namespace) -> int:
             wait_sec=args.timeout,
         )
     print(result)
-    if "[mcp-cli-relay 已关闭]" in result or " 失败]" in result:
+    if (
+        "[mcp-cli-relay 已暂停]" in result
+        or "[mcp-cli-relay 已关闭]" in result
+        or " 失败]" in result
+    ):
         return 1
     return 0
 
@@ -207,12 +215,23 @@ def cmd_status(args: argparse.Namespace) -> int:
         since_minutes=args.since_minutes,
         format="json" if args.json else "markdown",
     )
-    print(result)
-    if not args.json:
-        cfg = bridge_config.load_config(ws)
-        relay_state = "开启" if cfg.relay_enabled else "关闭"
+    cfg = bridge_config.load_config(ws)
+    if args.json:
+        try:
+            payload = json.loads(result)
+        except (TypeError, ValueError):
+            payload = None
+        if isinstance(payload, dict):
+            payload["paused"] = cfg.paused
+            payload["auto_hook_enabled"] = cfg.auto_hook_enabled
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(result)
+    else:
+        print(result)
+        paused_state = "已暂停" if cfg.paused else "运行中"
         hook_state = "开启" if cfg.auto_hook_enabled else "关闭"
-        print(f"当前开关状态：多模型接力总开关={relay_state} | 首轮自动协作提醒={hook_state}")
+        print(f"当前开关状态：多模型接力总开关={paused_state} | 首轮自动协作提醒={hook_state}")
     return 0
 
 

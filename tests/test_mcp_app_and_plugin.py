@@ -23,10 +23,12 @@ from local_cli_bridge.server import (
     app_reconcile_stats,
     app_run_health_check,
     app_save_bridge_config,
-    app_set_relay_mode,
+    app_set_paused,
     app_unlock_pool,
     app_upsert_custom_engine,
+    control_bridge,
     execute_with_doubao,
+    execute_with_local_llm,
     execute_with_qoder,
     execute_with_workbuddy,
     list_bridge_jobs,
@@ -35,11 +37,11 @@ from local_cli_bridge.server import (
     open_relay_dashboard,
     relay_dashboard_html,
     scan_with_doubao,
-    set_relay_mode,
     wait_bridge_job,
 )
 
 _SWITCH_ENV_VARS = (
+    "BRIDGE_PAUSED",
     "BRIDGE_RELAY_ENABLED",
     "BRIDGE_DISABLED",
     "BRIDGE_AUTO_HOOK_ENABLED",
@@ -76,9 +78,14 @@ def test_mcp_app_resource_and_tool_metadata() -> None:
         "app_discover_clis",
         "app_upsert_custom_engine",
         "app_delete_custom_engine",
+        "app_set_paused",
         "app_unlock_pool",
     ):
         assert by_name[app_only_tool].meta == {"ui": {"visibility": ["app"]}}
+
+    assert "control_bridge" in by_name
+    assert "set_relay_mode" not in by_name
+    assert "app_set_relay_mode" not in by_name
 
     resources = asyncio.run(mcp.list_resources())
     ui_res = [r for r in resources if str(r.uri) == APP_URI]
@@ -292,7 +299,8 @@ def test_pre_invocation_hook_protojson_contract(tmp_path: Path) -> None:
     env = dict(os.environ)
     env["BRIDGE_QUOTA_PATH"] = str(quota_file)
     env["BRIDGE_CONFIG_PATH"] = str(tmp_path / "missing_cfg.json")
-    env.pop("BRIDGE_DISABLE_AUTO_HOOK", None)
+    for name in _SWITCH_ENV_VARS:
+        env.pop(name, None)
 
     def run_hook(payload: dict, extra_env: dict[str, str] | None = None) -> dict:
         run_env = {**env, **(extra_env or {})}
@@ -334,7 +342,7 @@ def test_pre_invocation_hook_protojson_contract(tmp_path: Path) -> None:
     )
 
 
-def test_pre_invocation_hook_relay_switch_matrix(tmp_path: Path) -> None:
+def test_pre_invocation_hook_pause_and_auto_hook_matrix(tmp_path: Path) -> None:
     import subprocess
     import sys
 
@@ -353,11 +361,12 @@ def test_pre_invocation_hook_relay_switch_matrix(tmp_path: Path) -> None:
     for name in _SWITCH_ENV_VARS:
         env.pop(name, None)
 
-    def run_hook(cfg_payload: dict | None) -> dict:
+    def run_hook(cfg_payload: dict | None, extra_env: dict[str, str] | None = None) -> dict:
         if cfg_payload is None:
             cfg_file.unlink(missing_ok=True)
         else:
             cfg_file.write_text(json.dumps(cfg_payload), encoding="utf-8")
+        run_env = {**env, **(extra_env or {})}
         proc = subprocess.run(
             [sys.executable, str(hook_script)],
             input=json.dumps(
@@ -367,56 +376,134 @@ def test_pre_invocation_hook_relay_switch_matrix(tmp_path: Path) -> None:
             capture_output=True,
             text=True,
             encoding="utf-8",
-            env=env,
+            env=run_env,
             timeout=5,
         )
         assert proc.returncode == 0
         return json.loads(proc.stdout)
 
-    # Case 1: both switches on (default, no config file) -> injects auto reminder
+    # Case 1: 默认（无配置文件，未暂停且自动提醒开启）-> 注入自动协作提醒
     out_on = run_hook(None)
     msg_on = out_on["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "[mcp-cli-relay 自动协作提醒]" in msg_on
     assert out_on["terminationBehavior"] == ""
 
-    # Case 2: relay on but auto hook off -> silent {}
+    # Case 2: 显式未暂停且自动提醒开启 -> 注入
+    out_enabled = run_hook({"paused": False, "auto_hook_enabled": True})
+    assert "[mcp-cli-relay 自动协作提醒]" in out_enabled["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    # Case 3: 自动提醒关闭（未暂停）-> 静默 {}
+    assert run_hook({"paused": False, "auto_hook_enabled": False}) == {}
     assert run_hook({"relay_enabled": True, "auto_hook_enabled": False}) == {}
 
-    # Case 3: relay off overrides the static routing rules -> closed notice
-    out_off = run_hook({"relay_enabled": False})
-    msg_off = out_off["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert "[mcp-cli-relay 状态: 已关闭]" in msg_off
-    assert "严禁调用 scan_with_doubao" in msg_off
+    # Case 4: paused=True -> 静默 {}
+    assert run_hook({"paused": True, "auto_hook_enabled": True}) == {}
+    assert run_hook({"paused": True}) == {}
+
+    # Case 5: 旧配置 relay_enabled=False 兼容为 paused=True -> 静默 {}
+    assert run_hook({"relay_enabled": False}) == {}
+
+    # Case 6: 旧配置 relay_enabled=True 且自动提醒开启 -> 注入
+    out_legacy_on = run_hook({"relay_enabled": True, "auto_hook_enabled": True})
+    assert "[mcp-cli-relay 自动协作提醒]" in out_legacy_on["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    # Case 7: 环境变量优先级高于文件：BRIDGE_PAUSED=0 覆盖文件 paused=True
+    out_env_resume = run_hook({"paused": True}, extra_env={"BRIDGE_PAUSED": "0"})
+    assert "[mcp-cli-relay 自动协作提醒]" in out_env_resume["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    # Case 8: 环境变量暂停 / 关闭自动提醒 -> 静默 {}
+    assert run_hook({"paused": False}, extra_env={"BRIDGE_PAUSED": "1"}) == {}
+    assert run_hook({"paused": False}, extra_env={"BRIDGE_RELAY_ENABLED": "0"}) == {}
+    assert run_hook({"paused": False}, extra_env={"BRIDGE_DISABLED": "1"}) == {}
+    assert run_hook({"paused": False}, extra_env={"BRIDGE_DISABLE_AUTO_HOOK": "1"}) == {}
+    assert run_hook({"paused": False}, extra_env={"BRIDGE_AUTO_HOOK_ENABLED": "0"}) == {}
 
 
-def test_set_relay_mode_query_and_persist(tmp_path: Path, monkeypatch) -> None:
+def test_control_bridge_status_pause_resume_and_auto_hook(tmp_path: Path, monkeypatch) -> None:
     _isolate_switch_env(monkeypatch)
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
     # conftest.py autouse fixture 已将 config.default_config_path / server.default_config_path
     # 与 BRIDGE_CONFIG_PATH 一并隔离到该路径，这里直接沿用同一落盘位置。
     expected_cfg = tmp_path / "_isolated_bridge.config.json"
 
-    queried = json.loads(set_relay_mode())
-    assert queried["ok"] is True
-    assert queried["relay_enabled"] is True
+    queried = json.loads(control_bridge(action="status"))
+    assert queried["paused"] is False
     assert queried["auto_hook_enabled"] is True
     assert queried["env_overrides"] == []
-    assert queried["config_path"] == str(expected_cfg)
+    assert "hint" not in queried
+    assert queried["running_jobs"] == []
+    assert queried["running_jobs_count"] == 0
 
-    updated = json.loads(set_relay_mode(relay_enabled=False, auto_hook_enabled=False))
-    assert updated["relay_enabled"] is False
-    assert updated["auto_hook_enabled"] is False
-
+    paused = json.loads(control_bridge(action="pause"))
+    assert paused["ok"] is True
+    assert paused["paused"] is True
+    assert paused["auto_hook_enabled"] is True
+    assert paused["env_overrides"] == []
+    assert "hint" not in paused
     persisted = json.loads(expected_cfg.read_text(encoding="utf-8"))
-    assert persisted["relay_enabled"] is False
+    assert persisted["paused"] is True
+    assert "relay_enabled" not in persisted
+    assert json.loads(control_bridge(action="status"))["paused"] is True
+
+    hook_off = json.loads(control_bridge(auto_hook_enabled=False))
+    assert hook_off["paused"] is True
+    assert hook_off["auto_hook_enabled"] is False
+    persisted = json.loads(expected_cfg.read_text(encoding="utf-8"))
+    assert persisted["paused"] is True
     assert persisted["auto_hook_enabled"] is False
 
-    requery = json.loads(set_relay_mode())
-    assert requery["relay_enabled"] is False
+    requery = json.loads(control_bridge(action="status"))
+    assert requery["paused"] is True
     assert requery["auto_hook_enabled"] is False
 
+    resumed = json.loads(control_bridge(action="resume"))
+    assert resumed["ok"] is True
+    assert resumed["paused"] is False
+    assert resumed["auto_hook_enabled"] is False
+    persisted = json.loads(expected_cfg.read_text(encoding="utf-8"))
+    assert persisted["paused"] is False
+    assert persisted["auto_hook_enabled"] is False
+    assert json.loads(control_bridge(action="status"))["paused"] is False
 
-def test_app_relay_mode_tools_and_dashboard_state(tmp_path: Path, monkeypatch) -> None:
+
+def test_control_bridge_reports_env_overrides(tmp_path: Path, monkeypatch) -> None:
+    _isolate_switch_env(monkeypatch)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+    expected_cfg = tmp_path / "_isolated_bridge.config.json"
+
+    for env_name in ("BRIDGE_PAUSED", "BRIDGE_RELAY_ENABLED", "BRIDGE_DISABLED"):
+        # BRIDGE_PAUSED=1 / BRIDGE_RELAY_ENABLED=0 / BRIDGE_DISABLED=1 都覆盖为 paused=True
+        value = "0" if env_name == "BRIDGE_RELAY_ENABLED" else "1"
+        monkeypatch.setenv(env_name, value)
+        status = json.loads(control_bridge(action="status"))
+        assert status["paused"] is True
+        assert status["env_overrides"] == [env_name]
+        assert env_name in status["hint"]
+        monkeypatch.delenv(env_name)
+
+    monkeypatch.setenv("BRIDGE_AUTO_HOOK_ENABLED", "0")
+    status_hook = json.loads(control_bridge(action="status"))
+    assert status_hook["auto_hook_enabled"] is False
+    assert status_hook["env_overrides"] == ["BRIDGE_AUTO_HOOK_ENABLED"]
+    assert "环境变量覆盖" in status_hook["hint"]
+    monkeypatch.delenv("BRIDGE_AUTO_HOOK_ENABLED")
+
+    # 环境变量覆盖时，pause / resume 的返回仍以环境变量为准，并附带 env_overrides 与 hint
+    monkeypatch.setenv("BRIDGE_PAUSED", "1")
+    paused = json.loads(control_bridge(action="pause"))
+    assert paused["paused"] is True
+    assert paused["env_overrides"] == ["BRIDGE_PAUSED"]
+    assert "BRIDGE_PAUSED" in paused["hint"]
+
+    resumed = json.loads(control_bridge(action="resume"))
+    assert resumed["paused"] is True
+    assert resumed["env_overrides"] == ["BRIDGE_PAUSED"]
+    assert "环境变量覆盖" in resumed["hint"]
+    persisted = json.loads(expected_cfg.read_text(encoding="utf-8"))
+    assert persisted["paused"] is False
+
+
+def test_app_pause_tools_and_dashboard_state(tmp_path: Path, monkeypatch) -> None:
     _isolate_switch_env(monkeypatch)
     monkeypatch.setenv("BRIDGE_STATS_PATH", str(tmp_path / "stats.jsonl"))
     monkeypatch.setenv("BRIDGE_QUOTA_PATH", str(tmp_path / "quotas.json"))
@@ -424,43 +511,74 @@ def test_app_relay_mode_tools_and_dashboard_state(tmp_path: Path, monkeypatch) -
     # conftest.py autouse fixture 已同时 patch config 与 server 的 default_config_path，
     # 这里无需再单独 patch；直接复用同一隔离路径校验落盘内容。
     global_cfg = tmp_path / "_isolated_bridge.config.json"
+    # 遗留旧键 relay_enabled 在写入 paused 后应被自动清理
+    global_cfg.write_text(
+        json.dumps({"relay_enabled": True, "auto_hook_enabled": True}),
+        encoding="utf-8",
+    )
 
-    res_save = app_save_bridge_config(relay_enabled=False, auto_hook_enabled=False)
+    res_save = app_save_bridge_config(paused=True, auto_hook_enabled=False)
     assert res_save.is_error is False
     assert res_save.structured_content["ok"] is True
     saved = res_save.structured_content["saved"]["saved"]
-    assert saved["relay_enabled"] is False
+    assert saved["paused"] is True
     assert saved["auto_hook_enabled"] is False
+    assert "relay_enabled" not in saved
     persisted = json.loads(global_cfg.read_text(encoding="utf-8"))
-    assert persisted["relay_enabled"] is False
+    assert persisted["paused"] is True
     assert persisted["auto_hook_enabled"] is False
+    assert "relay_enabled" not in persisted
 
     state = _build_dashboard_state()
-    assert state["config"]["relay_enabled"] is False
+    assert state["paused"] is True
+    assert state["config"]["paused"] is True
     assert state["config"]["auto_hook_enabled"] is False
 
-    res_toggle = app_set_relay_mode(relay_enabled=True)
-    assert res_toggle.is_error is False
-    assert res_toggle.structured_content["ok"] is True
-    assert res_toggle.structured_content["relay_enabled"] is True
-    assert res_toggle.structured_content["auto_hook_enabled"] is False
+    # app_set_paused 只传 paused：auto_hook_enabled 保持原值
+    res_resume = app_set_paused(paused=False)
+    assert res_resume.is_error is False
+    assert res_resume.structured_content["ok"] is True
+    assert res_resume.structured_content["paused"] is False
+    assert res_resume.structured_content["auto_hook_enabled"] is False
+    state_resume = _build_dashboard_state()
+    assert state_resume["config"]["paused"] is False
+    assert state_resume["config"]["auto_hook_enabled"] is False
 
+    # app_set_paused 只传 auto_hook_enabled：paused 保持原值
+    res_hook_on = app_set_paused(auto_hook_enabled=True)
+    assert res_hook_on.is_error is False
+    assert res_hook_on.structured_content["paused"] is False
+    assert res_hook_on.structured_content["auto_hook_enabled"] is True
+    state_hook_on = _build_dashboard_state()
+    assert state_hook_on["config"]["paused"] is False
+    assert state_hook_on["config"]["auto_hook_enabled"] is True
+
+    # 同时切换两项且状态同步落盘
+    res_both = app_set_paused(paused=True, auto_hook_enabled=False)
+    assert res_both.is_error is False
+    assert res_both.structured_content["paused"] is True
+    assert res_both.structured_content["auto_hook_enabled"] is False
+    assert res_both.structured_content["state"]["config"]["paused"] is True
+    assert res_both.structured_content["state"]["config"]["auto_hook_enabled"] is False
     state_after = _build_dashboard_state()
-    assert state_after["config"]["relay_enabled"] is True
+    assert state_after["config"]["paused"] is True
     assert state_after["config"]["auto_hook_enabled"] is False
+    persisted_after = json.loads(global_cfg.read_text(encoding="utf-8"))
+    assert persisted_after["paused"] is True
+    assert persisted_after["auto_hook_enabled"] is False
 
 
 def _fail_stub(stub_name: str):
     def _stub(*_args, **_kwargs):
-        pytest.fail(f"`{stub_name}` 不应在接力总开关关闭时被调用")
+        pytest.fail(f"`{stub_name}` 不应在桥接暂停时被调用")
 
     return _stub
 
 
-def test_relay_disabled_guard_blocks_all_dispatch_tools(tmp_path: Path, monkeypatch) -> None:
+def test_paused_guard_blocks_all_dispatch_tools(tmp_path: Path, monkeypatch) -> None:
     _isolate_switch_env(monkeypatch)
     cfg_file = tmp_path / "bridge.config.json"
-    cfg_file.write_text(json.dumps({"relay_enabled": False}), encoding="utf-8")
+    cfg_file.write_text(json.dumps({"paused": True}), encoding="utf-8")
     monkeypatch.setenv("BRIDGE_CONFIG_PATH", str(cfg_file))
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
 
@@ -479,26 +597,35 @@ def test_relay_disabled_guard_blocks_all_dispatch_tools(tmp_path: Path, monkeypa
     monkeypatch.setattr(
         "local_cli_bridge.server.run_relay_execution", _fail_stub("run_relay_execution")
     )
+    monkeypatch.setattr(
+        "local_cli_bridge.server.invoke_local_llm", _fail_stub("invoke_local_llm")
+    )
 
     for fn_res in (
         scan_with_doubao(str(ws), "扫描任务"),
         execute_with_doubao(str(ws), "开发任务"),
         execute_with_workbuddy(str(ws), "修复任务"),
         execute_with_qoder(str(ws), "接力任务"),
+        execute_with_local_llm(str(ws), "本地任务"),
     ):
-        assert "[mcp-cli-relay 已关闭]" in fn_res or "[mcp-cli-relay 已暂停]" in fn_res
+        assert "[mcp-cli-relay 已暂停]" in fn_res
+
+    # 旧配置 relay_enabled=False 同样兼容为暂停拦截
+    cfg_file.write_text(json.dumps({"relay_enabled": False}), encoding="utf-8")
+    assert "[mcp-cli-relay 已暂停]" in scan_with_doubao(str(ws), "扫描任务")
 
 
-def test_relay_on_auto_hook_off_does_not_block_scan(tmp_path: Path, monkeypatch) -> None:
+def test_unpaused_auto_hook_off_does_not_block_scan(tmp_path: Path, monkeypatch) -> None:
     _isolate_switch_env(monkeypatch)
     cfg_file = tmp_path / "bridge.config.json"
     cfg_file.write_text(
-        json.dumps({"relay_enabled": True, "auto_hook_enabled": False}),
+        json.dumps({"paused": False, "auto_hook_enabled": False}),
         encoding="utf-8",
     )
     monkeypatch.setenv("BRIDGE_CONFIG_PATH", str(cfg_file))
     monkeypatch.setenv("BRIDGE_STATS_PATH", str(tmp_path / "stats.jsonl"))
     monkeypatch.setenv("BRIDGE_QUOTA_PATH", str(tmp_path / "quotas.json"))
+    monkeypatch.setenv("BRIDGE_PERSIST_JOBS", "0")
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
 
     ws = tmp_path / "repo"
@@ -516,19 +643,22 @@ def test_relay_on_auto_hook_off_does_not_block_scan(tmp_path: Path, monkeypatch)
     monkeypatch.setattr("local_cli_bridge.server.invoke_scan_engine", fake_scan)
 
     result = scan_with_doubao(str(ws), "扫描任务", wait_sec=2.0)
-    assert "[mcp-cli-relay 已关闭]" not in result
+    assert "[mcp-cli-relay 已暂停]" not in result
     assert "[scan_with_doubao 成功" in result
     assert "全库扫描摘要OK" in result
 
 
-def test_bundled_dashboard_html_includes_relay_toggle() -> None:
+def test_bundled_dashboard_html_includes_pause_controls() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     html_path = repo_root / "src" / "local_cli_bridge" / "ui" / "dashboard.html"
     html = html_path.read_text(encoding="utf-8")
-    assert "app_set_relay_mode" in html
+    assert "app_set_paused" in html
     assert "toggle-pause" in html
-    assert "switch-relay" in html
     assert "switch-auto-hook" in html
     # esbuild 压缩会把中文字面量转义为 \uXXXX（如 暂停 -> \u6682\u505c），
     # 统一小写后比对转义序列，同时兼容未转义的原始中文。
     assert "暂停" in html or "\\u6682\\u505c" in html.lower()
+    # 已删除的旧接力开关入口不得残留在打包产物中。
+    assert "app_set_relay_mode" not in html
+    assert "switch-relay" not in html
+    assert "toggle-relay" not in html

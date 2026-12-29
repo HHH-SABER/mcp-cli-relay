@@ -150,7 +150,6 @@ def _build_dashboard_state(
             "paused": cfg.paused,
             "config_source": cfg.config_source,
             "user_config_path": str(default_config_path()),
-            "relay_enabled": cfg.relay_enabled,
             "auto_hook_enabled": cfg.auto_hook_enabled,
             "scan_engine": cfg.scan_engine,
             "relay_chain": list(cfg.relay_chain),
@@ -229,15 +228,36 @@ def _format_cross_session_summary(cross_data: dict[str, object]) -> str:
     )
 
 
-def _check_relay_enabled_guard(tool_name: str, cfg: BridgeConfig) -> str | None:
-    """Hard gate: block external CLI dispatch when the relay master switch is off."""
-    if cfg.relay_enabled:
-        return None
-    return (
-        f"[mcp-cli-relay 已关闭] 当前多模型接力总开关处于关闭状态，已跳过 `{tool_name}` "
-        "外部 CLI 调度。请直接由主模型独立处理当前任务；如需重新启用，"
-        "可在「多模型控制台」点击开启，或调用 `set_relay_mode(relay_enabled=True)`。"
-    )
+def _active_env_overrides() -> list[str]:
+    """Return environment variable names currently overriding pause / auto-hook config."""
+    return [
+        name
+        for name in (
+            "BRIDGE_PAUSED",
+            "BRIDGE_RELAY_ENABLED",
+            "BRIDGE_DISABLED",
+            "BRIDGE_DISABLE_AUTO_HOOK",
+            "BRIDGE_AUTO_HOOK_ENABLED",
+        )
+        if os.environ.get(name, "").strip()
+    ]
+
+
+def _pause_switch_payload(cfg: BridgeConfig, message: str) -> str:
+    """Render JSON feedback for pause/resume switch changes, including env override info."""
+    env_overrides = _active_env_overrides()
+    payload: dict[str, Any] = {
+        "ok": True,
+        "paused": cfg.paused,
+        "auto_hook_enabled": cfg.auto_hook_enabled,
+        "message": message,
+        "env_overrides": env_overrides,
+    }
+    if env_overrides:
+        payload["hint"] = (
+            f"检测到环境变量覆盖（{', '.join(env_overrides)}），环境变量优先级高于配置文件。"
+        )
+    return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 @mcp.tool()
@@ -266,9 +286,6 @@ def scan_with_doubao(
     cfg = load_config(workspace)
     if cfg.paused:
         return _paused_banner()
-    guard_msg = _check_relay_enabled_guard("scan_with_doubao", cfg)
-    if guard_msg is not None:
-        return guard_msg
     sid = current_session_id()
     effective_wait = cfg.mcp_soft_wait_sec if wait_sec is None else wait_sec
 
@@ -369,9 +386,6 @@ def execute_with_doubao(
     cfg = load_config(workspace)
     if cfg.paused:
         return _paused_banner()
-    guard_msg = _check_relay_enabled_guard("execute_with_doubao", cfg)
-    if guard_msg is not None:
-        return guard_msg
     sid = current_session_id()
     effective_wait = cfg.mcp_soft_wait_sec if wait_sec is None else wait_sec
 
@@ -468,9 +482,6 @@ def execute_with_workbuddy(
     cfg = load_config(workspace)
     if cfg.paused:
         return _paused_banner()
-    guard_msg = _check_relay_enabled_guard("execute_with_workbuddy", cfg)
-    if guard_msg is not None:
-        return guard_msg
     sid = current_session_id()
     effective_wait = cfg.mcp_soft_wait_sec if wait_sec is None else wait_sec
 
@@ -661,9 +672,6 @@ def execute_with_qoder(
     cfg = load_config(workspace)
     if cfg.paused:
         return _paused_banner()
-    guard_msg = _check_relay_enabled_guard("execute_with_qoder", cfg)
-    if guard_msg is not None:
-        return guard_msg
     sid = current_session_id()
     effective_wait = cfg.mcp_soft_wait_sec if wait_sec is None else wait_sec
     engine_hint = preferred_engine.strip() or f"relay({workload}/{normalize_difficulty(difficulty)})"
@@ -756,34 +764,50 @@ def list_bridge_jobs() -> str:
 
 
 @mcp.tool()
-def control_bridge(action: str = "status", job_id: str = "") -> str:
-    """控制桥接派单启停与运行中任务终止（`status` / `pause` / `resume` / `start` / `stop` / `stop_all`）。"""
+def control_bridge(
+    action: str = "status",
+    job_id: str = "",
+    auto_hook_enabled: bool | None = None,
+) -> str:
+    """控制桥接派单启停、首轮自动提醒开关与运行中任务终止（`status` / `pause` / `resume` / `start` / `stop` / `stop_all`）。"""
     act = (action or "status").strip().lower()
 
+    if auto_hook_enabled is not None:
+        save_user_config_updates({"auto_hook_enabled": bool(auto_hook_enabled)})
+
     if act == "status":
+        cfg = load_config()
         running_jobs = [
             job for job in _JOB_MANAGER.list_jobs() if job.get("status") == "running"
         ]
-        return json.dumps(
-            {
-                "paused": load_config().paused,
-                "running_jobs_count": len(running_jobs),
-                "running_jobs": running_jobs,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
+        env_overrides = _active_env_overrides()
+        payload: dict[str, Any] = {
+            "paused": cfg.paused,
+            "auto_hook_enabled": cfg.auto_hook_enabled,
+            "running_jobs_count": len(running_jobs),
+            "running_jobs": running_jobs,
+            "env_overrides": env_overrides,
+        }
+        if env_overrides:
+            payload["hint"] = (
+                f"检测到环境变量覆盖（{', '.join(env_overrides)}），环境变量优先级高于配置文件。"
+            )
+        return json.dumps(payload, ensure_ascii=False, indent=2)
 
     if act == "pause":
         save_user_config_updates({"paused": True})
-        return (
+        return _pause_switch_payload(
+            load_config(),
             "已暂停新的外部派单与自动提醒；正在运行中的任务不受影响。"
-            "如需恢复，请调用 control_bridge(action=\"resume\") 或在「多模型控制台」点击「启动」。"
+            "如需恢复，请调用 control_bridge(action=\"resume\") 或在「多模型控制台」点击「启动」。",
         )
 
     if act in ("resume", "start"):
         save_user_config_updates({"paused": False})
-        return "已恢复启动：桥接已重新开始接收新的外部派单，自动协作提醒已启用。"
+        return _pause_switch_payload(
+            load_config(),
+            "已恢复启动：桥接已重新开始接收新的外部派单。",
+        )
 
     if act == "stop":
         cleaned = job_id.strip()
@@ -817,58 +841,12 @@ def open_relay_dashboard(tab: str = "overview", workspace_dir: str = "") -> mcp_
     cross_md = _format_cross_session_summary(state["cross_session"])
     summary_parts = [p for p in (cross_md, quota_md) if p]
     text = "\n\n".join(summary_parts) if summary_parts else "已打开多模型控制台。"
-    if not state["config"]["relay_enabled"]:
-        text = "⚠️ 当前多模型接力总开关处于【已关闭】状态。\n\n" + text
-    return _app_result(text, state)
-
-
-@mcp.tool()
-def set_relay_mode(
-    relay_enabled: bool | None = None,
-    auto_hook_enabled: bool | None = None,
-) -> str:
-    """查询或切换多模型接力总开关（`relay_enabled`）与首轮自动协作提醒开关（`auto_hook_enabled`）；不传参时仅查询当前状态。"""
-    updates: dict[str, Any] = {}
-    if relay_enabled is not None:
-        updates["relay_enabled"] = bool(relay_enabled)
-    if auto_hook_enabled is not None:
-        updates["auto_hook_enabled"] = bool(auto_hook_enabled)
-    if updates:
-        save_user_config_updates(updates)
-    cfg = load_config()
-    env_overrides: list[str] = [
-        name
-        for name in (
-            "BRIDGE_RELAY_ENABLED",
-            "BRIDGE_DISABLED",
-            "BRIDGE_AUTO_HOOK_ENABLED",
-            "BRIDGE_DISABLE_AUTO_HOOK",
+    if state["config"]["paused"]:
+        text = (
+            "⏸️ 当前桥接处于【已暂停】状态，新的外部派单将被拦下；"
+            "可在控制台点击顶部「启动」或调用 control_bridge(action=\"resume\") 恢复。\n\n" + text
         )
-        if os.environ.get(name, "").strip()
-    ]
-    relay_state = "开启" if cfg.relay_enabled else "关闭"
-    hook_state = "开启" if cfg.auto_hook_enabled else "关闭"
-    override_note = (
-        f"注意：检测到环境变量覆盖（{', '.join(env_overrides)}），环境变量优先级高于配置文件。"
-        if env_overrides
-        else ""
-    )
-    summary = (
-        f"多模型接力总开关（relay_enabled）当前为【{relay_state}】，"
-        f"首轮自动协作提醒开关（auto_hook_enabled）当前为【{hook_state}】。{override_note}"
-    )
-    return json.dumps(
-        {
-            "ok": True,
-            "relay_enabled": cfg.relay_enabled,
-            "auto_hook_enabled": cfg.auto_hook_enabled,
-            "config_path": str(default_config_path()),
-            "env_overrides": env_overrides,
-            "summary": summary,
-        },
-        ensure_ascii=False,
-        indent=2,
-    )
+    return _app_result(text, state)
 
 
 @mcp.tool(meta=_INLINE_UI_META)
@@ -1164,7 +1142,7 @@ def app_save_bridge_config(
     workbuddy_hard_model: str | None = None,
     workbuddy_hard_effort: str = "",
     workbuddy_fallback_model: str | None = None,
-    relay_enabled: bool | None = None,
+    paused: bool | None = None,
     auto_hook_enabled: bool | None = None,
 ) -> mcp_types.CallToolResult:
     """App-only tool: persist global user bridge.config.json preferences from the dashboard UI."""
@@ -1205,8 +1183,8 @@ def app_save_bridge_config(
         updates["local_llm_api_key"] = local_llm_api_key.strip()
     if local_llm_timeout_sec is not None:
         updates["local_llm_timeout_sec"] = local_llm_timeout_sec
-    if relay_enabled is not None:
-        updates["relay_enabled"] = bool(relay_enabled)
+    if paused is not None:
+        updates["paused"] = bool(paused)
     if auto_hook_enabled is not None:
         updates["auto_hook_enabled"] = bool(auto_hook_enabled)
 
@@ -1221,32 +1199,6 @@ def app_probe_local_llm(base_url: str = "", api_key: str = "") -> mcp_types.Call
     cfg = load_config()
     probe = probe_local_llm(cfg, base_url=base_url, api_key=api_key)
     return _app_result("ok", {"ok": bool(probe.get("available")), "probe": probe})
-
-
-@mcp.tool(meta=_APP_ONLY_META)
-def app_set_relay_mode(
-    relay_enabled: bool | None = None,
-    auto_hook_enabled: bool | None = None,
-) -> mcp_types.CallToolResult:
-    """App-only tool: immediately toggle relay_enabled or auto_hook_enabled from the dashboard UI."""
-    updates: dict[str, Any] = {}
-    if relay_enabled is not None:
-        updates["relay_enabled"] = bool(relay_enabled)
-    if auto_hook_enabled is not None:
-        updates["auto_hook_enabled"] = bool(auto_hook_enabled)
-    if updates:
-        save_user_config_updates(updates)
-    state = _build_dashboard_state()
-    return _app_result(
-        "ok",
-        {
-            "ok": True,
-            "relay_enabled": state["config"]["relay_enabled"],
-            "auto_hook_enabled": state["config"]["auto_hook_enabled"],
-            "paused": state["config"]["paused"],
-            "state": state,
-        },
-    )
 
 
 @mcp.tool(meta=_APP_ONLY_META)
@@ -1297,11 +1249,28 @@ def app_delete_custom_engine(name: str) -> mcp_types.CallToolResult:
 
 
 @mcp.tool(meta=_APP_ONLY_META)
-def app_set_paused(paused: bool) -> mcp_types.CallToolResult:
-    """App-only tool: pause or resume new external dispatches from the dashboard UI."""
-    save_user_config_updates({"paused": bool(paused)})
+def app_set_paused(
+    paused: bool | None = None,
+    auto_hook_enabled: bool | None = None,
+) -> mcp_types.CallToolResult:
+    """App-only tool: pause/resume new external dispatches or toggle auto-hook reminders from the dashboard UI."""
+    updates: dict[str, Any] = {}
+    if paused is not None:
+        updates["paused"] = bool(paused)
+    if auto_hook_enabled is not None:
+        updates["auto_hook_enabled"] = bool(auto_hook_enabled)
+    if updates:
+        save_user_config_updates(updates)
     state = _build_dashboard_state()
-    return _app_result("ok", {"ok": True, "paused": bool(paused), "state": state})
+    return _app_result(
+        "ok",
+        {
+            "ok": True,
+            "paused": state["config"]["paused"],
+            "auto_hook_enabled": state["config"]["auto_hook_enabled"],
+            "state": state,
+        },
+    )
 
 
 @mcp.tool(meta=_APP_ONLY_META)

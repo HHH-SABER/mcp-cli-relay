@@ -28,9 +28,8 @@ description: 使用与管理 mcp-cli-relay 多模型 CLI 桥接插件：打开�
 
 ## 5. 开关与暂停多模型接力
 
-* **控制台一键开关**：控制台顶栏提供状态指示、「⏸ 暂停 / ▶ 启动」一键按钮及「■ 停止 (N)」活动任务终止按钮；「路由与配置」页提供分级双开关（`relay_enabled` 多模型接力总开关，与 `paused` 双向联动；`auto_hook_enabled` 首轮自动协作提醒开关），点击即刻保存。
-* **对话内切换**：用户说“关闭多模型 / 开启多模型 / 关闭自动提醒”时，调用 `set_relay_mode(relay_enabled=..., auto_hook_enabled=...)`；不传参可查询当前开关状态。
-* **两档开关差异**：关闭 `relay_enabled` 会彻底暂停自动路由提示并拦截外部 CLI 外派工具；仅关闭 `auto_hook_enabled` 时只静默首轮 Hook 自动提醒，仍保留手动调用外部 CLI 的能力。
+* **控制台操作**：顶栏提供状态指示、「⏸ 暂停 / ▶ 启动」一键按钮及「■ 停止 (N)」活动任务终止按钮；「路由与配置」页提供独立的「首轮自动协作提醒 (`auto_hook_enabled`)」开关，点击即刻保存（暂停期间自动提醒同样不会触发）。
+* **对话内切换**：用户说“暂停 / 启动 / 停止多模型 / 开关自动提醒 / 查看状态”时，统一调用 `control_bridge(action="pause" / "resume" / "stop" / "stop_all" / "status", auto_hook_enabled=...)`（`pause` 暂停新派单与自动提醒、`resume` 恢复启动、`stop` 按 `job_id` 停止单个运行中任务、`stop_all` 停止全部运行中任务、`status` 查询当前状态）；暂停期间严禁调用外部 CLI 工具，直接由主模型独立完成。
 
 ## 6. Antigravity 额度不足时的零费用替代（Gemini 桌面端 + 本地 CLI 闭环）
 

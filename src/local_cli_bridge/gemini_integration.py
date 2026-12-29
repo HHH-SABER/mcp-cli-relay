@@ -40,7 +40,7 @@ def render_gemini_rules_markdown() -> str:
 3. **三施工（切片）**：单次切片严格 ≤3 个文件。中小活默认 `execute_with_workbuddy`；大活/批量改动用 `execute_with_doubao` 或 `execute_with_qoder(..., workload="large")`；高难度单点用 `execute_with_qoder(..., difficulty="hard")`。
 4. **防超时续等**：工具返回 `[后台任务运行中 | job_id: ...]` 时，严禁主大脑自己重做该任务，必须立即调用 `wait_bridge_job(job_id="...", wait_sec=120)` 续等，直到拿到最终结果。
 5. **特例**：单文件 ≤10 行的微调与纯问答可直接完成，不必走多模型切分；学术论文写作与审阅禁用多模型切分。
-6. **终端纯文本管理**（Gemini CLI 无图形面板时使用）：查/改额度用 `manage_quota_budget`；开关/查询接力模式用 `set_relay_mode`；体检用 `check_bridge_health`；查看/输出战报用 `get_bridge_stats(workspace_dir=..., since_minutes=60, format="markdown")`。
+6. **终端纯文本管理**（Gemini CLI 无图形面板时使用）：查/改额度用 `manage_quota_budget`；开关/暂停/查询多模型状态用 `control_bridge(action="pause"/"resume"/"status", auto_hook_enabled=...)`；体检用 `check_bridge_health`；查看/输出战报用 `get_bridge_stats(workspace_dir=..., since_minutes=60, format="markdown")`。
 7. **过程播报与结项战报**：凡是调用过外部桥接工具（scan/execute/wait），最终回复必须附带战报（来自 `get_bridge_stats`），并注明"主大脑自身配额消耗以客户端为准"。
 """.strip()
 

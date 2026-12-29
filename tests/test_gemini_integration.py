@@ -243,7 +243,7 @@ def test_read_handoff_section_and_build_execution_prompt(tmp_path: Path) -> None
 
 
 def test_cli_run_plan_dry_run_and_dispatch(tmp_path: Path, monkeypatch, capsys) -> None:
-    """run-plan：dry-run 仅打印施工提示词；派发按引擎路由，关闭文案返回退出码 1。"""
+    """run-plan：dry-run 仅打印施工提示词；派发按引擎路由，暂停拦截文案返回退出码 1。"""
     ws = tmp_path / "ws"
     ws.mkdir()
     plan_body = (
@@ -292,10 +292,10 @@ def test_cli_run_plan_dry_run_and_dispatch(tmp_path: Path, monkeypatch, capsys) 
     assert calls["qoder"]["workload"] == "small"
     assert calls["qoder"]["difficulty"] == "hard"
 
-    # --- 引擎返回接力已关闭文案时：退出码 1 ---
+    # --- 引擎返回桥接已暂停文案时：退出码 1 ---
     monkeypatch.setattr(
         "local_cli_bridge.server.execute_with_qoder",
-        lambda **kwargs: "[mcp-cli-relay 已关闭] relay_disabled，请先开启多模型接力。",
+        lambda **kwargs: "[mcp-cli-relay 已暂停] 当前已暂停接收新的外部派单（正在运行中的任务不受影响）。",
     )
     rc = cli.main(["run-plan", "--workspace", str(ws), "--engine", "auto", "--no-handoff"])
     assert rc == 1
@@ -331,6 +331,15 @@ def test_cli_scan_with_copy_desktop(tmp_path: Path, monkeypatch) -> None:
 
 def test_cli_status_outputs_markdown_and_json(tmp_path: Path, monkeypatch, capsys) -> None:
     """status：markdown 输出附带开关状态行；--json 输出战报 JSON 文本；均退出 0。"""
+    for env_name in (
+        "BRIDGE_PAUSED",
+        "BRIDGE_RELAY_ENABLED",
+        "BRIDGE_DISABLED",
+        "BRIDGE_DISABLE_AUTO_HOOK",
+        "BRIDGE_AUTO_HOOK_ENABLED",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
     ws = tmp_path / "ws"
     ws.mkdir()
 
@@ -347,12 +356,14 @@ def test_cli_status_outputs_markdown_and_json(tmp_path: Path, monkeypatch, capsy
     assert rc == 0
     out = capsys.readouterr().out
     assert "桥接战报" in out
-    assert "多模型接力总开关" in out
-    assert "首轮自动协作提醒" in out
+    assert "多模型接力总开关=运行中" in out
+    assert "首轮自动协作提醒=开启" in out
 
-    # --- JSON 输出：仅战报 JSON，无开关状态行 ---
+    # --- JSON 输出：仅战报 JSON（附加 paused / auto_hook_enabled 状态字段），无开关状态行 ---
     rc = cli.main(["status", "--workspace", str(ws), "--json"])
     assert rc == 0
     out = capsys.readouterr().out
     assert '"sessions": 3' in out
+    assert '"paused": false' in out
+    assert '"auto_hook_enabled": true' in out
     assert "多模型接力总开关" not in out

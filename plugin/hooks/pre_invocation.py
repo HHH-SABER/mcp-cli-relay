@@ -74,29 +74,27 @@ def _load_user_config() -> dict[str, object]:
 
 
 def _resolve_switch_states() -> tuple[bool, bool]:
-    """Resolve (relay_enabled, auto_hook_enabled) with env > config > default True."""
+    """Resolve (paused, auto_hook_enabled) with env > config > default."""
     cfg = _load_user_config()
 
     paused_env = os.environ.get("BRIDGE_PAUSED", "").strip()
     relay_env = os.environ.get("BRIDGE_RELAY_ENABLED", "").strip()
     disabled_raw = os.environ.get("BRIDGE_DISABLED", "").strip()
     if paused_env:
-        relay_enabled = not _parse_bool(paused_env, False)
+        paused = _parse_bool(paused_env, False)
     elif relay_env:
-        relay_enabled = _parse_bool(relay_env, True)
+        paused = not _parse_bool(relay_env, True)
     elif disabled_raw:
-        relay_enabled = not _parse_bool(disabled_raw, False)
+        paused = _parse_bool(disabled_raw, False)
     else:
         file_paused = cfg.get("paused")
         file_relay = cfg.get("relay_enabled")
-        if isinstance(file_paused, bool) and file_relay is None:
-            relay_enabled = not file_paused
-        elif file_relay is not None and not isinstance(file_paused, bool):
-            relay_enabled = _parse_bool(file_relay, True)
-        elif isinstance(file_paused, bool) and file_relay is not None:
-            relay_enabled = _parse_bool(file_relay, True) and not file_paused
+        if isinstance(file_paused, bool):
+            paused = file_paused
+        elif file_relay is not None:
+            paused = not _parse_bool(file_relay, True)
         else:
-            relay_enabled = True
+            paused = False
 
     disable_hook_env = os.environ.get("BRIDGE_DISABLE_AUTO_HOOK", "").strip()
     auto_hook_env = os.environ.get("BRIDGE_AUTO_HOOK_ENABLED", "").strip()
@@ -107,11 +105,12 @@ def _resolve_switch_states() -> tuple[bool, bool]:
     else:
         auto_hook_enabled = _parse_bool(cfg.get("auto_hook_enabled"), True)
 
-    return relay_enabled, auto_hook_enabled
+    return paused, auto_hook_enabled
 
 
 def _is_auto_hook_disabled() -> bool:
-    return not _resolve_switch_states()[1]
+    paused, auto_hook_enabled = _resolve_switch_states()
+    return paused or not auto_hook_enabled
 
 
 def _parse_iso_ts(raw: object) -> datetime | None:
@@ -393,40 +392,8 @@ def main() -> None:
         _emit({})
         return
 
-    relay_enabled, auto_hook_enabled = _resolve_switch_states()
-    cfg_raw = _load_user_config()
-    paused_explicit = (
-        _parse_bool(os.environ.get("BRIDGE_PAUSED", ""), False)
-        or (cfg_raw.get("paused") is True and cfg_raw.get("relay_enabled") is not False)
-    )
-
-    if paused_explicit:
-        _emit({})
-        return
-
-    if not relay_enabled:
-        override_reminder = (
-            "[mcp-cli-relay 状态: 已关闭] 用户已主动关闭多模型接力总开关。"
-            "本轮请忽略 AGENTS.md 中的多模型自动路由规则，严禁调用 scan_with_doubao / "
-            "execute_with_doubao / execute_with_workbuddy / execute_with_qoder，"
-            "直接由主模型独立完成任务（仅当用户明确要求打开控制台、查询额度或重新开启多模型接力时，"
-            "才可调用相应管理工具）。"
-        )
-        _emit(
-            {
-                "injectSteps": [
-                    {
-                        "systemMessage": {
-                            "systemMessage": override_reminder,
-                        }
-                    }
-                ],
-                "terminationBehavior": "",
-            }
-        )
-        return
-
-    if not auto_hook_enabled:
+    paused, auto_hook_enabled = _resolve_switch_states()
+    if paused or not auto_hook_enabled:
         _emit({})
         return
 

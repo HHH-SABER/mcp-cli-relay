@@ -30,7 +30,7 @@
 - **跨平台进程树超时清理**：同时兼容 Windows（`CREATE_NEW_PROCESS_GROUP` + `taskkill /T`）与 macOS / Linux（`start_new_session` + `killpg`），杜绝子进程超时残留。
 - **原子化交接单管理**：基于 HTML 注释锚点 + 同目录临时文件原子替换更新 `HANDOFF.md`，支持追加模式（`append=True`）与工作区路径防穿越校验。
 - **深度健康检查与协作战报**：支持 CLI 版本与登录态轻量探测（脱敏输出）；自动解析各 CLI 的 JSON 用量与 `Git` 文件变动数，在每次工具返回顶部附带单行 `[协作回执]`，并支持通过 `get_bridge_stats(format="markdown")` 一键输出协作分工与积分参考战报。
-- **原生交互式 MCP App 控制台（v0.6.0–v0.10.0）**：内置 `open_relay_dashboard`（支持 Antigravity 对话内嵌、侧边栏 `+` 菜单及左侧全局入口），提供额度总览与一键校准、跨会话战报明细、接力顺位配置、分级双开关（`relay_enabled` / `auto_hook_enabled` 与顶栏 `⏸ 暂停 / ▶ 启动` 双向联动及 `■ 停止 (N)` 活动任务终止）和 CLI 体检 4 大面板，面板交互零主模型 Token 消耗。
+- **原生交互式 MCP App 控制台（v0.6.0–v0.10.1）**：内置 `open_relay_dashboard`（支持 Antigravity 对话内嵌、侧边栏 `+` 菜单及左侧全局入口），提供额度总览与一键校准、跨会话战报明细、接力顺位配置、统一暂停与停止控制（顶栏 `⏸ 暂停 / ▶ 启动`、`■ 停止 (N)` 与路由页独立 `auto_hook_enabled` 自动提醒开关）和 CLI 体检 4 大面板，面板交互零主模型 Token 消耗。
 - **Gemini 桌面端 / CLI 闭环集成（v0.10.0）**：新增 `local-cli-bridge-helper` 终端助手（`scan` / `pack-desktop` / `apply-plan` / `run-plan` / `status`）与 `scripts/setup-gemini-cli.{ps1,sh}`，与 Antigravity 共用 `HANDOFF.md`、`quotas.json` 和 `stats.jsonl`。
 - **标准 Antigravity Plugin 形态**：仓库内置 `plugin/` 目录与跨平台一键安装脚本（`scripts/install-plugin.ps1` / `install-plugin.sh`），支持一键启停整套 MCP 工具、省额度路由规则与 Skill。
 
