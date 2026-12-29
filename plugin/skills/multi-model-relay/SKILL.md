@@ -25,3 +25,27 @@ description: 使用与管理 mcp-cli-relay 多模型 CLI 桥接插件：打开�
 * **遇到 `[后台任务运行中 | job_id: ...]`**：说明任务已超过默认 120 秒软等待窗口但仍在后台正常跑，切勿重跑或让主大脑接手返工，直接调用 `wait_bridge_job(job_id="...", wait_sec=120)` 续等直至拿到完整结果（也可用 `list_bridge_jobs` 查看运行中任务）。
 * **账户池误锁或触发 30 分钟熔断冷却**：额度充足但显示「已耗尽」时，可在控制台卡片点 **「解除熔断」**，或调用 `manage_quota_budget(action="unlock", engine="<pool>")`。
 * **健康检查与熔断恢复**：运行 `check_bridge_health(deep=True)` 或控制台「CLI 体检」核验可执行文件路径、登录状态和可用模型；若接力链触发 `dirty_workspace_abort` 熔断，先检查 `git status` 确认半成品改动，再决定回滚或显式传 `allow_dirty_fallback=True` 续跑。
+
+## 5. 开关与暂停多模型接力
+
+* **控制台一键开关**：控制台顶栏提供状态指示、「⏸ 暂停 / ▶ 启动」一键按钮及「■ 停止 (N)」活动任务终止按钮；「路由与配置」页提供分级双开关（`relay_enabled` 多模型接力总开关，与 `paused` 双向联动；`auto_hook_enabled` 首轮自动协作提醒开关），点击即刻保存。
+* **对话内切换**：用户说“关闭多模型 / 开启多模型 / 关闭自动提醒”时，调用 `set_relay_mode(relay_enabled=..., auto_hook_enabled=...)`；不传参可查询当前开关状态。
+* **两档开关差异**：关闭 `relay_enabled` 会彻底暂停自动路由提示并拦截外部 CLI 外派工具；仅关闭 `auto_hook_enabled` 时只静默首轮 Hook 自动提醒，仍保留手动调用外部 CLI 的能力。
+
+## 6. Antigravity 额度不足时的零费用替代（Gemini 桌面端 + 本地 CLI 闭环）
+
+当 Antigravity 主大脑额度不足或耗尽时，首选 Gemini 桌面端做大脑、本地 CLI 施工的零 API 费用闭环；终端 `gemini` CLI 仅在持有 API Key 或企业 GCP 账号时可选。
+
+### 6.1 首选零费用闭环（Gemini 桌面端做大脑 + `local-cli-bridge-helper` 终端施工）
+
+完整四步命令行，与 Antigravity 共用同一份 `HANDOFF.md`、`quotas.json` 与 `stats.jsonl`，额度与战报跨端一致：
+
+1. **摸底并打包**：`local-cli-bridge-helper scan --workspace . --task "摸底任务" --copy-desktop`（豆包摸底写入 `HANDOFF.md` 模块一，并把协作包复制到剪贴板；也可用 `local-cli-bridge-helper pack-desktop --workspace . --copy` 单独打包）。
+2. **桌面端推演**：切到 Gemini 桌面端（Hydrogen / 共享屏幕）`Ctrl+V` 粘贴协作包，完成架构推演与共享屏幕排错，可借助其视觉能力分析截图；拿到规划后复制。
+3. **方案回写**：`local-cli-bridge-helper apply-plan --workspace . --from-clipboard`，桌面端方案原子写回 `HANDOFF.md` 模块二。
+4. **派施工与战报**：`local-cli-bridge-helper run-plan --workspace . --slice "切片 1"` 派本地 CLI 按切片施工；`local-cli-bridge-helper status --workspace .` 查看余量战报与开关状态。
+
+### 6.2 可选终端大脑：`gemini` CLI（仅限 Gemini API Key / Vertex AI）
+
+* Google 已停用个人账号（含 Google AI Pro 订阅）通过 OAuth 登录经典 `gemini` CLI，仅支持企业 / GCP 账号，或使用 Gemini API Key（AI Studio）与 Vertex AI。
+* 仅当已配置 `GEMINI_API_KEY` 或企业 GCP Vertex AI 时，才运行 `scripts/setup-gemini-cli.ps1`（或 `.sh`）幂等同步 `~/.gemini/settings.json`（注册 relay MCP 服务）与 `~/.gemini/GEMINI.md`（写入省额度路由规则锚点块，自动保留用户自定义内容）；进入 `gemini` 后输入 `/mcp` 确认 relay 服务就绪。

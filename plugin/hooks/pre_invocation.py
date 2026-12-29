@@ -20,7 +20,8 @@ _ACADEMIC_RE = re.compile(
     r"(论文|审稿|开题报告|文献综述|摘要润色|学位论文|期刊投稿|学术写作)"
 )
 _DASHBOARD_RE = re.compile(
-    r"^(打开)?多模型控制台|^查看(一下)?(余额|余量)|^校准(一下)?(余额|余量)|(^(暂停|恢复|启动|停止)(一下)?多模型)"
+    r"^(打开)?多模型控制台|^查看(一下)?(余额|余量)|^校准(一下)?(余额|余量)"
+    r"|^(关闭|暂停|停用|禁用|开启|启用|恢复|启动|停止)(一下)?多模型"
 )
 
 _STATUS_LABELS = {
@@ -44,25 +45,73 @@ def _configure_stdio() -> None:
             pass
 
 
-def _is_auto_hook_disabled() -> bool:
-    if os.environ.get("BRIDGE_DISABLE_AUTO_HOOK", "").strip() == "1":
-        return True
-    if os.environ.get("BRIDGE_PAUSED", "").strip() == "1":
-        return True
+def _parse_bool(value: object, default: bool) -> bool:
+    """Parse boolean values from config files or environment strings."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"1", "true", "yes", "on"}:
+            return True
+        if lowered in {"0", "false", "no", "off"}:
+            return False
+    return default
+
+
+def _load_user_config() -> dict[str, object]:
+    """Load the user bridge.config.json dict without importing local_cli_bridge."""
     cfg_path = Path(
         os.environ.get("BRIDGE_CONFIG_PATH", "").strip()
         or (Path.home() / ".local-cli-bridge" / "bridge.config.json")
     ).expanduser()
-    if cfg_path.is_file():
-        try:
-            data = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and (
-                data.get("auto_hook_enabled") is False or data.get("paused") is True
-            ):
-                return True
-        except (OSError, json.JSONDecodeError):
-            pass
-    return False
+    if not cfg_path.is_file():
+        return {}
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _resolve_switch_states() -> tuple[bool, bool]:
+    """Resolve (relay_enabled, auto_hook_enabled) with env > config > default True."""
+    cfg = _load_user_config()
+
+    paused_env = os.environ.get("BRIDGE_PAUSED", "").strip()
+    relay_env = os.environ.get("BRIDGE_RELAY_ENABLED", "").strip()
+    disabled_raw = os.environ.get("BRIDGE_DISABLED", "").strip()
+    if paused_env:
+        relay_enabled = not _parse_bool(paused_env, False)
+    elif relay_env:
+        relay_enabled = _parse_bool(relay_env, True)
+    elif disabled_raw:
+        relay_enabled = not _parse_bool(disabled_raw, False)
+    else:
+        file_paused = cfg.get("paused")
+        file_relay = cfg.get("relay_enabled")
+        if isinstance(file_paused, bool) and file_relay is None:
+            relay_enabled = not file_paused
+        elif file_relay is not None and not isinstance(file_paused, bool):
+            relay_enabled = _parse_bool(file_relay, True)
+        elif isinstance(file_paused, bool) and file_relay is not None:
+            relay_enabled = _parse_bool(file_relay, True) and not file_paused
+        else:
+            relay_enabled = True
+
+    disable_hook_env = os.environ.get("BRIDGE_DISABLE_AUTO_HOOK", "").strip()
+    auto_hook_env = os.environ.get("BRIDGE_AUTO_HOOK_ENABLED", "").strip()
+    if disable_hook_env:
+        auto_hook_enabled = not _parse_bool(disable_hook_env, False)
+    elif auto_hook_env:
+        auto_hook_enabled = _parse_bool(auto_hook_env, True)
+    else:
+        auto_hook_enabled = _parse_bool(cfg.get("auto_hook_enabled"), True)
+
+    return relay_enabled, auto_hook_enabled
+
+
+def _is_auto_hook_disabled() -> bool:
+    return not _resolve_switch_states()[1]
 
 
 def _parse_iso_ts(raw: object) -> datetime | None:
@@ -326,10 +375,6 @@ def main() -> None:
         _emit({})
         return
 
-    if _is_auto_hook_disabled():
-        _emit({})
-        return
-
     if int(payload.get("invocationNum", -1)) != 0:
         _emit({})
         return
@@ -345,6 +390,43 @@ def main() -> None:
         _emit({})
         return
     if _DASHBOARD_RE.match(last_input):
+        _emit({})
+        return
+
+    relay_enabled, auto_hook_enabled = _resolve_switch_states()
+    cfg_raw = _load_user_config()
+    paused_explicit = (
+        _parse_bool(os.environ.get("BRIDGE_PAUSED", ""), False)
+        or (cfg_raw.get("paused") is True and cfg_raw.get("relay_enabled") is not False)
+    )
+
+    if paused_explicit:
+        _emit({})
+        return
+
+    if not relay_enabled:
+        override_reminder = (
+            "[mcp-cli-relay 状态: 已关闭] 用户已主动关闭多模型接力总开关。"
+            "本轮请忽略 AGENTS.md 中的多模型自动路由规则，严禁调用 scan_with_doubao / "
+            "execute_with_doubao / execute_with_workbuddy / execute_with_qoder，"
+            "直接由主模型独立完成任务（仅当用户明确要求打开控制台、查询额度或重新开启多模型接力时，"
+            "才可调用相应管理工具）。"
+        )
+        _emit(
+            {
+                "injectSteps": [
+                    {
+                        "systemMessage": {
+                            "systemMessage": override_reminder,
+                        }
+                    }
+                ],
+                "terminationBehavior": "",
+            }
+        )
+        return
+
+    if not auto_hook_enabled:
         _emit({})
         return
 

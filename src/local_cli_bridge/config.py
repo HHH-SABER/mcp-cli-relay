@@ -154,6 +154,8 @@ class BridgeConfig:
     local_llm_timeout_sec: int = DEFAULT_LOCAL_LLM_TIMEOUT_SEC
     scan_engine: str = DEFAULT_SCAN_ENGINE
     relay_chain: tuple[str, ...] = DEFAULT_RELAY_CHAIN
+    relay_enabled: bool = True
+    auto_hook_enabled: bool = True
     handoff_path: str = DEFAULT_HANDOFF_REL_PATH
     stats_path: Path = field(default_factory=default_stats_path)
     quota_path: Path = field(default_factory=default_quota_path)
@@ -320,6 +322,18 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
         except (OSError, json.JSONDecodeError):
             config_source = f"invalid_config_fallback:{config_file}"
 
+    # Global fallback: when a non-default config file (e.g. <workspace>/bridge.config.json)
+    # omits the relay switches, honor the user's global default config instead.
+    relay_enabled_raw: Any = file_data.get("relay_enabled")
+    auto_hook_enabled_raw: Any = file_data.get("auto_hook_enabled")
+    if config_file is not None and config_file != default_config_path():
+        if "relay_enabled" not in file_data or "auto_hook_enabled" not in file_data:
+            global_data = _read_json_dict(default_config_path())
+            if "relay_enabled" not in file_data:
+                relay_enabled_raw = global_data.get("relay_enabled")
+            if "auto_hook_enabled" not in file_data:
+                auto_hook_enabled_raw = global_data.get("auto_hook_enabled")
+
     doubao_model = os.environ.get(
         "DOUBAO_MODEL", str(file_data.get("doubao_model", DEFAULT_DOUBAO_MODEL))
     ).strip() or DEFAULT_DOUBAO_MODEL
@@ -458,12 +472,45 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
         os.environ.get("BRIDGE_JSON_OUTPUT", file_data.get("json_output_mode", True)),
         True,
     )
-    paused = _parse_bool(
-        os.environ.get("BRIDGE_PAUSED", file_data.get("paused", False)),
-        False,
-    )
+    paused_env = os.environ.get("BRIDGE_PAUSED", "").strip()
+    relay_env = os.environ.get("BRIDGE_RELAY_ENABLED", "").strip()
+    disabled_raw = os.environ.get("BRIDGE_DISABLED", "").strip()
+    if paused_env:
+        paused = _parse_bool(paused_env, False)
+        relay_enabled = not paused
+    elif relay_env:
+        relay_enabled = _parse_bool(relay_env, True)
+        paused = not relay_enabled
+    elif disabled_raw:
+        paused = _parse_bool(disabled_raw, False)
+        relay_enabled = not paused
+    else:
+        file_paused = file_data.get("paused")
+        file_relay = relay_enabled_raw
+        if isinstance(file_paused, bool) and file_relay is None:
+            paused = file_paused
+            relay_enabled = not paused
+        elif file_relay is not None and not isinstance(file_paused, bool):
+            relay_enabled = _parse_bool(file_relay, True)
+            paused = not relay_enabled
+        elif isinstance(file_paused, bool) and file_relay is not None:
+            paused = file_paused or not _parse_bool(file_relay, True)
+            relay_enabled = not paused
+        else:
+            paused = False
+            relay_enabled = True
+
     credit_multipliers = _parse_credit_multipliers(file_data.get("credit_multipliers"))
     custom_engines = _parse_custom_engines(file_data.get("custom_engines"))
+
+    disable_hook_env = os.environ.get("BRIDGE_DISABLE_AUTO_HOOK", "").strip()
+    auto_hook_env = os.environ.get("BRIDGE_AUTO_HOOK_ENABLED", "").strip()
+    if disable_hook_env:
+        auto_hook_enabled = not _parse_bool(disable_hook_env, False)
+    elif auto_hook_env:
+        auto_hook_enabled = _parse_bool(auto_hook_env, True)
+    else:
+        auto_hook_enabled = _parse_bool(auto_hook_enabled_raw, True)
 
     return BridgeConfig(
         doubao_model=doubao_model,
@@ -489,6 +536,8 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
         local_llm_timeout_sec=local_llm_timeout,
         scan_engine=scan_engine,
         relay_chain=relay_chain,
+        relay_enabled=relay_enabled,
+        auto_hook_enabled=auto_hook_enabled,
         handoff_path=handoff_path,
         stats_path=stats_path,
         quota_path=quota_path,
@@ -505,7 +554,7 @@ def load_config(workspace: Path | None = None) -> BridgeConfig:
     )
 
 
-_EDITABLE_BOOL_CONFIG_KEYS = frozenset({"paused", "auto_hook_enabled"})
+_EDITABLE_BOOL_CONFIG_KEYS = frozenset({"paused", "relay_enabled", "auto_hook_enabled"})
 _EDITABLE_STR_CONFIG_KEYS = frozenset(
     {
         "scan_engine",
@@ -586,6 +635,11 @@ def save_user_config_updates(
         for key in _EDITABLE_BOOL_CONFIG_KEYS:
             if key in updates and isinstance(updates[key], bool):
                 existing[key] = bool(updates[key])
+
+        if "paused" in updates and isinstance(updates["paused"], bool) and "relay_enabled" not in updates:
+            existing["relay_enabled"] = not bool(updates["paused"])
+        elif "relay_enabled" in updates and isinstance(updates["relay_enabled"], bool) and "paused" not in updates:
+            existing["paused"] = not bool(updates["relay_enabled"])
 
         if "local_llm_timeout_sec" in updates and updates["local_llm_timeout_sec"] is not None:
             existing["local_llm_timeout_sec"] = _parse_int(

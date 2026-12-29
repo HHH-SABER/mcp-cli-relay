@@ -153,6 +153,8 @@ interface DashboardState {
     local_llm_api_key_configured?: boolean;
     custom_engines: string[];
     paused?: boolean;
+    relay_enabled: boolean;
+    auto_hook_enabled: boolean;
   };
 }
 
@@ -241,6 +243,17 @@ function applyState(next: DashboardState): void {
   };
   if (next.initial_tab && ["overview", "stats", "routing", "health"].includes(next.initial_tab)) {
     activeTab = next.initial_tab as TabId;
+  }
+}
+
+function applyRelayModeState(next: DashboardState): void {
+  state = next;
+  if (draftConfig) {
+    // 仅同步接力开关字段，避免覆写用户尚未保存的其他草稿编辑
+    draftConfig.relay_enabled = next.config.relay_enabled;
+    draftConfig.auto_hook_enabled = next.config.auto_hook_enabled;
+  } else {
+    applyState(next);
   }
 }
 
@@ -661,6 +674,29 @@ function renderRouting(): string {
     </div>
 
     <div class="card" style="margin-bottom:12px;">
+      <div class="section-title" style="margin-top:0;">功能开关（点击即刻保存生效）</div>
+      <div class="switch-row">
+        <div class="switch-info">
+          <div class="switch-title">多模型接力总开关 (relay_enabled)</div>
+          <div class="switch-desc">关闭后彻底暂停多模型自动路由与外部 CLI 调度（仅保留控制台、查余额与开关本身）</div>
+        </div>
+        <button type="button" role="switch" aria-checked="${state.config.relay_enabled ? "true" : "false"}" class="toggle-switch ${state.config.relay_enabled ? "on" : ""}" data-action="switch-relay" ${busy ? "disabled" : ""}><span class="toggle-knob"></span></button>
+      </div>
+      <div class="switch-row">
+        <div class="switch-info">
+          <div class="switch-title">首轮自动协作提醒 (auto_hook_enabled)</div>
+          <div class="switch-desc">控制 PreInvocation Hook 是否在新对话首轮自动注入余量与路由规则提醒；可单独关闭，保留手动点名调用外部 CLI</div>
+          ${
+            !state.config.relay_enabled
+              ? `<div class="muted" style="font-size:11px;margin-top:2px;">提示：总开关关闭期间，自动提醒同样不会触发。</div>`
+              : ""
+          }
+        </div>
+        <button type="button" role="switch" aria-checked="${state.config.auto_hook_enabled ? "true" : "false"}" class="toggle-switch ${state.config.auto_hook_enabled ? "on" : ""}" data-action="switch-auto-hook" ${busy ? "disabled" : ""}><span class="toggle-knob"></span></button>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:12px;">
       <div class="field" style="max-width:320px;margin-bottom:12px;">
         <label>只读扫描引擎 (scan_engine)</label>
         <select data-cfg="scan_engine">
@@ -972,7 +1008,7 @@ function render(): void {
     return;
   }
 
-  const isPaused = Boolean(state.paused ?? state.config?.paused);
+  const isPaused = Boolean(state.paused ?? state.config?.paused ?? (state.config?.relay_enabled === false));
   const runningJobs = (state.active_jobs || []).filter((j) => String(j.status || "") === "running");
   const runningCount = runningJobs.length;
 
@@ -1013,7 +1049,16 @@ function render(): void {
         : ""
     }
 
-    ${isPaused ? `<div class="paused-banner"><span>⏸ 当前已暂停接收新的外部派单与自动协作提醒（正在运行中的任务不受影响）。点击右上角「▶ 启动」随时恢复。</span></div>` : ""}
+    ${
+      isPaused
+        ? `<div class="banner paused-banner">
+            <div>
+              <strong>⏸ 当前已暂停接收新的外部派单与自动协作提醒</strong>（正在运行中的任务不受影响；控制台、额度管理与体检仍可正常使用）。
+            </div>
+            <button class="btn sm primary" data-action="toggle-pause" ${busy ? "disabled" : ""}>▶ 立即恢复</button>
+          </div>`
+        : ""
+    }
 
     <div class="tabs">
       <button class="tab-btn ${activeTab === "overview" ? "active" : ""}" data-tab="overview">额度总览与校准</button>
@@ -1117,6 +1162,33 @@ document.addEventListener("click", async (ev) => {
       if (payload?.state) applyState(payload.state);
       const cnt = payload?.reconciled?.reconciled_events ?? 0;
       showToast(cnt > 0 ? `已跨会话补记 ${cnt} 条未入账调用` : "所有会话均已对账完成，无遗漏记录");
+    } finally {
+      busy = false;
+      render();
+    }
+  } else if (action === "toggle-relay" || action === "switch-relay" || action === "switch-auto-hook") {
+    if (!state || busy) return;
+    const isHookToggle = action === "switch-auto-hook";
+    const nextRelay = isHookToggle ? state.config.relay_enabled : !state.config.relay_enabled;
+    const nextHook = isHookToggle ? !state.config.auto_hook_enabled : state.config.auto_hook_enabled;
+    busy = true;
+    render();
+    try {
+      const args: Record<string, unknown> = isHookToggle
+        ? { auto_hook_enabled: nextHook }
+        : { relay_enabled: nextRelay };
+      const res = await app.callServerTool({ name: "app_set_relay_mode", arguments: args });
+      const payload = extractPayload(res) as { ok?: boolean; error?: string; state?: DashboardState } | null;
+      if (payload?.state) applyRelayModeState(payload.state);
+      if (payload?.ok === false) {
+        showToast(payload.error || "切换失败", true);
+      } else if (isHookToggle) {
+        showToast(nextHook ? "已开启首轮自动协作提醒" : "已关闭首轮自动协作提醒");
+      } else {
+        showToast(nextRelay ? "已重新开启多模型接力功能" : "已关闭多模型接力功能");
+      }
+    } catch (err) {
+      showToast(`切换失败: ${err instanceof Error ? err.message : String(err)}`, true);
     } finally {
       busy = false;
       render();
